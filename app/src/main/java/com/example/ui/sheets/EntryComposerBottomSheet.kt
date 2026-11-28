@@ -69,7 +69,7 @@ import com.example.data.model.ActionSubmitState
 import com.example.ui.theme.EksiNeonGreen
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.snapshotFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -229,14 +229,10 @@ fun EntryComposerBottomSheet(
     val latestTopicDraft = topicDrafts.firstOrNull()
 
     // 2 saniye debounce ile otomatik taslak kaydı
-    LaunchedEffect(topicId) {
-        if (topicId.isBlank()) return@LaunchedEffect
-        androidx.compose.runtime.snapshotFlow { value.text }
-            .collectLatest { text ->
-                if (text.isBlank()) return@collectLatest
-                delay(2000L)
-                onSaveDraft(text, text)
-            }
+    LaunchedEffect(topicId, value.text) {
+        if (topicId.isBlank() || value.text.isBlank()) return@LaunchedEffect
+        delay(2000L)
+        if (value.text.isNotBlank()) onSaveDraft(value.text, value.text)
     }
 
     // Submit başarılı olunca taslakları temizle
