@@ -2,6 +2,13 @@
 
 Tüm önemli değişiklikler bu dosyada listelenir.
 
+## [1.3.0] - 2026-11-25
+### Eklenen
+- Entry taslakları: yazılan entry otomatik kaydedilir, composer açılışında geri yüklenebilir.
+- Yazı boyutu ve satır aralığı ayarı.
+- Entry başına tahmini okuma süresi rozeti.
+- Entry composer'da sesle yazma (voice-to-text).
+
 ## [1.2.1] - 2026-11-25
 ### Düzeltilen
 - Sürüm artışı (versionCode 4); v1.2.0 sonrası CI/bulut araç (coder-toolbox, coder-index) ve NOTES.md güncellemelerini içeren bakım sürümü.

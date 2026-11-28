@@ -9,12 +9,18 @@ import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Kullanıcının tema tercihini (`OLED_BLACK`, `DARK_GRAY`, `CLASSIC_LIGHT`)
@@ -23,6 +29,19 @@ import androidx.core.view.WindowCompat
 object ThemePreferencesManager {
     private const val PREFS_NAME = "eksin_theme_prefs"
     private const val KEY_THEME_MODE = "selected_theme_mode"
+    private const val KEY_FONT_SCALE = "pref_font_scale"
+    private const val KEY_LINE_SPACING = "pref_line_spacing"
+
+    private const val MIN_FONT_SCALE = 0.85f
+    private const val MAX_FONT_SCALE = 1.30f
+    private const val MIN_LINE_SPACING = 0.9f
+    private const val MAX_LINE_SPACING = 1.5f
+
+    private val _fontScale = MutableStateFlow(1f)
+    val fontScaleFlow: StateFlow<Float> = _fontScale.asStateFlow()
+
+    private val _lineSpacing = MutableStateFlow(1f)
+    val lineSpacingFlow: StateFlow<Float> = _lineSpacing.asStateFlow()
 
     fun loadSavedTheme(context: Context): AppThemeMode {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -36,6 +55,34 @@ object ThemePreferencesManager {
         ActiveThemeState.currentMode = mode
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit().putString(KEY_THEME_MODE, mode.storageKey).apply()
+    }
+
+    fun loadFontScale(context: Context): Float {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val clamped = prefs.getFloat(KEY_FONT_SCALE, 1f).coerceIn(MIN_FONT_SCALE, MAX_FONT_SCALE)
+        _fontScale.value = clamped
+        return clamped
+    }
+
+    fun saveFontScale(context: Context, scale: Float) {
+        val clamped = scale.coerceIn(MIN_FONT_SCALE, MAX_FONT_SCALE)
+        _fontScale.value = clamped
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putFloat(KEY_FONT_SCALE, clamped).apply()
+    }
+
+    fun loadLineSpacing(context: Context): Float {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val clamped = prefs.getFloat(KEY_LINE_SPACING, 1f).coerceIn(MIN_LINE_SPACING, MAX_LINE_SPACING)
+        _lineSpacing.value = clamped
+        return clamped
+    }
+
+    fun saveLineSpacing(context: Context, value: Float) {
+        val clamped = value.coerceIn(MIN_LINE_SPACING, MAX_LINE_SPACING)
+        _lineSpacing.value = clamped
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putFloat(KEY_LINE_SPACING, clamped).apply()
     }
 }
 
@@ -175,6 +222,15 @@ fun EksinOledTheme(
     ActiveThemeState.currentMode = themeMode
     val colorScheme = colorSchemeForMode(themeMode)
 
+    val context = LocalContext.current
+    LaunchedEffect(Unit) {
+        ThemePreferencesManager.loadFontScale(context)
+        ThemePreferencesManager.loadLineSpacing(context)
+    }
+    val fontScale by ThemePreferencesManager.fontScaleFlow.collectAsState()
+    val lineSpacing by ThemePreferencesManager.lineSpacingFlow.collectAsState()
+    val typography = buildTypography(fontScale, lineSpacing)
+
     val view = LocalView.current
     if (!view.isInEditMode) {
         SideEffect {
@@ -192,7 +248,7 @@ fun EksinOledTheme(
 
     MaterialTheme(
         colorScheme = colorScheme,
-        typography = Typography,
+        typography = typography,
         shapes = EksinShapes,
         content = content
     )

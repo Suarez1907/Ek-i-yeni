@@ -21,8 +21,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import com.example.ui.theme.ThemePreferencesManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -54,6 +57,15 @@ fun SettingsBottomSheet(
     onOpenCloudflare: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
+    var fontScale by remember { mutableStateOf(1f) }
+    var lineSpacing by remember { mutableStateOf(1f) }
+
+    LaunchedEffect(Unit) {
+        fontScale = ThemePreferencesManager.loadFontScale(context)
+        lineSpacing = ThemePreferencesManager.loadLineSpacing(context)
+    }
+
     var apiKeyInput by remember { mutableStateOf(savedApiKey) }
     var apiKeyVisible by remember { mutableStateOf(false) }
     var apiKeyMessage by remember { mutableStateOf<String?>(null) }
@@ -227,6 +239,59 @@ fun SettingsBottomSheet(
                     actionLabel = "Değiştir",
                     onClick = onOpenThemeSelector
                 )
+            }
+
+            SettingsCard(title = "Erişilebilirlik") {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Yazı Boyutu (%${(fontScale * 100).toInt()})",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Aa",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Slider(
+                            value = fontScale,
+                            onValueChange = { fontScale = it },
+                            onValueChangeFinished = {
+                                ThemePreferencesManager.saveFontScale(context, fontScale)
+                            },
+                            valueRange = 0.85f..1.30f,
+                            steps = 8,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(horizontal = 12.dp)
+                        )
+                        Text(
+                            text = "Aa",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Satır Aralığı (%${(lineSpacing * 100).toInt()})",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Slider(
+                        value = lineSpacing,
+                        onValueChange = { lineSpacing = it },
+                        onValueChangeFinished = {
+                            ThemePreferencesManager.saveLineSpacing(context, lineSpacing)
+                        },
+                        valueRange = 0.9f..1.5f,
+                        steps = 6
+                    )
+                }
             }
 
             SettingsCard(title = "Bağlantı & Cloudflare") {

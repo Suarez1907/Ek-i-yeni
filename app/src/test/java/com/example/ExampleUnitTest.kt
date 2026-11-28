@@ -1,7 +1,10 @@
 package com.example
 
+import androidx.compose.ui.text.AnnotatedString
+import com.example.data.model.EntryItem
 import com.example.data.model.SearchFilter
 import com.example.data.model.SearchSortOrder
+import com.example.data.model.estimatedReadingTimeMinutes
 import com.example.data.remote.EksiParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -237,6 +240,44 @@ class ExampleUnitTest {
 
         val threads = parser.parseMessageThreads(html)
         assertNotNull(threads)
+    }
+
+    private fun fakeEntry(content: String): EntryItem = EntryItem(
+        id = "1",
+        contentHtml = content,
+        annotatedContent = AnnotatedString(content),
+        author = "test_yazar",
+        date = "01.01.2026 00:00",
+        editDate = null,
+        favoriteCount = 0,
+        isFavorited = false,
+        topicTitle = "test başlık"
+    )
+
+    @Test
+    fun estimatedReadingTimeMinutes_shortText_returnsOneMinute() {
+        val entry = fakeEntry((1..10).joinToString(" ") { "kelime" })
+        assertEquals(1, entry.estimatedReadingTimeMinutes())
+    }
+
+    @Test
+    fun estimatedReadingTimeMinutes_longText_scalesWithWords() {
+        val entry400 = fakeEntry((1..400).joinToString(" ") { "kelime" })
+        assertEquals(2, entry400.estimatedReadingTimeMinutes())
+        val entry1000 = fakeEntry((1..1000).joinToString(" ") { "kelime" })
+        assertEquals(5, entry1000.estimatedReadingTimeMinutes())
+    }
+
+    @Test
+    fun estimatedReadingTimeMinutes_emptyText_returnsOneMinute() {
+        assertEquals(1, fakeEntry("").estimatedReadingTimeMinutes())
+        assertEquals(1, fakeEntry("   ").estimatedReadingTimeMinutes())
+    }
+
+    @Test
+    fun estimatedReadingTimeMinutes_respectsCustomWpm() {
+        val entry = fakeEntry((1..200).joinToString(" ") { "kelime" })
+        assertEquals(2, entry.estimatedReadingTimeMinutes(wordsPerMinute = 100))
     }
 
     @Test
