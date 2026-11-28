@@ -5,6 +5,7 @@ import androidx.room.Room
 import com.example.BuildConfig
 import com.example.ai.GeminiHelper
 import com.example.data.local.AppDatabase
+import com.example.data.local.DraftDao
 import com.example.data.local.EksinDao
 import com.example.data.local.ReadStateDao
 import com.example.data.remote.EksiParser
@@ -174,6 +175,10 @@ object AppModule {
     @Provides
     @Singleton
     fun provideEksinDao(database: AppDatabase): EksinDao = database.eksinDao()
+
+    @Provides
+    @Singleton
+    fun provideDraftDao(database: AppDatabase): DraftDao = database.draftDao()
 }
 
 data class EksinServiceContainer(
