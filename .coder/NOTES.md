@@ -54,3 +54,7 @@ güncellenir. Tercih `ThemePreferencesManager` ile `SharedPreferences`'a
 
 ## Derleme ve Test
 GitHub Actions derlemesi: `./gradlew testDebugUnitTest assembleDebug`
+
+<!-- coder-scoped-rules -->
+## Proje kuralları
+<!-- /coder-scoped-rules -->
