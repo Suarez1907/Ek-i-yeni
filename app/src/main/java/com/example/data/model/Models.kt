@@ -51,6 +51,26 @@ data class EntryItem(
 }
 
 /**
+ * Entry içeriği için tahmini okuma süresi (dakika). Saf fonksiyon; ortalama [wordsPerMinute]
+ * kelime/dakika hızına göre hesaplanır, minimum 1 dakika döner.
+ */
+fun EntryItem.estimatedReadingTimeMinutes(wordsPerMinute: Int = 200): Int {
+    val wpm = wordsPerMinute.coerceAtLeast(1)
+    val words = plainText.trim().split(Regex("\\s+")).count { it.isNotBlank() }
+    if (words == 0) return 1
+    return kotlin.math.ceil(words.toDouble() / wpm).toInt().coerceAtLeast(1)
+}
+
+/**
+ * Haftalık okuma istatistikleri (ileride genişletilebilir).
+ * [dailyMinutes] gün-sayısı 7 olacak şekilde günlük okuma dakikalarını tutar.
+ */
+data class WeeklyReadingStats(
+    val totalMinutes: Int,
+    val dailyMinutes: List<Int> = emptyList()
+)
+
+/**
  * Başlık içi filtreleme modları:
  * - [TODAY_POPULAR]: Sadece Bugün (son 24 saatte yazılan entry'ler -> `?a=popular` veya `?day=YYYY-MM-DD`, boşsa tümüne fallback)
  * - [ALL]: Tüm entry'ler (1. sayfadan itibaren tüm başlık -> `?p=1`)

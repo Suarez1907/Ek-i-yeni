@@ -52,6 +52,7 @@ import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PersonSearch
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Share
@@ -120,6 +121,7 @@ import com.example.data.model.ActionSubmitState
 import com.example.data.model.EntryItem
 import com.example.data.model.TopicFilterMode
 import com.example.data.model.TopicItem
+import com.example.data.model.estimatedReadingTimeMinutes
 import com.example.data.remote.EksiParser
 import com.example.network.ContentSource
 import com.example.ui.components.AuthorMiniAvatar
@@ -1217,6 +1219,26 @@ fun SwipeableEntryOledCard(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
+                        val readingMinutes = entry.estimatedReadingTimeMinutes()
+                        if (readingMinutes > 1) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                modifier = Modifier.padding(end = 4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Schedule,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = "$readingMinutes dk okuma",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                         val displayFavCount = entry.favoriteCount + if (isFavorited && !entry.isFavorited) 1 else 0
                         Surface(
                             color = if (isFavorited) OledPillGreenBg else OledElevatedCard,
