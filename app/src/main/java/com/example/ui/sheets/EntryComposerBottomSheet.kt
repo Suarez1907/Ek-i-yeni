@@ -231,7 +231,7 @@ fun EntryComposerBottomSheet(
     // 2 saniye debounce ile otomatik taslak kaydı
     LaunchedEffect(topicId) {
         if (topicId.isBlank()) return@LaunchedEffect
-        snapshotFlow { value.text }
+        androidx.compose.runtime.snapshotFlow { value.text }
             .collectLatest { text ->
                 if (text.isBlank()) return@collectLatest
                 delay(2000L)
