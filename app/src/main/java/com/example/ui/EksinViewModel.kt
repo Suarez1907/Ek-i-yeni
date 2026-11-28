@@ -14,6 +14,8 @@ import com.example.ai.GeminiHelper
 import com.example.ai.GeminiImageGenerationResult
 import com.example.ai.GeminiStreamState
 import com.example.data.local.BookmarkedEntryEntity
+import com.example.data.local.DraftDao
+import com.example.data.local.DraftEntity
 import com.example.data.local.TopicReadStateEntity
 import com.example.data.model.ActionSubmitState
 import com.example.data.model.AuthorEntryTab
@@ -142,7 +144,8 @@ class EksinViewModel @Inject constructor(
     val userAgentProvider: UserAgentProvider,
     val webViewFetchBridge: WebViewFetchBridge,
     private val cloudflareManager: CloudflareChallengeManager,
-    private val geminiHelper: GeminiHelper
+    private val geminiHelper: GeminiHelper,
+    private val draftDao: DraftDao
 ) : ViewModel() {
 
     // 1. AKILLI OKUNDU TAKİBİ (SharedPreferences + Map<String, Int>: topicKey -> lastSeenEntryCount)
@@ -343,6 +346,38 @@ class EksinViewModel @Inject constructor(
             started = SharingStarted.WhileSubscribed(5000),
             initialValue = emptyList()
         )
+
+    val drafts: StateFlow<List<DraftEntity>> =
+        draftDao.observeDrafts().stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = emptyList()
+        )
+
+    fun draftsForTopic(topicId: String): Flow<List<DraftEntity>> =
+        draftDao.observeDraftsForTopic(topicId)
+
+    suspend fun saveDraft(
+        topicId: String,
+        topicTitle: String,
+        contentHtml: String,
+        contentText: String
+    ): Long = draftDao.upsertDraft(
+        DraftEntity(
+            topicId = topicId,
+            topicTitle = topicTitle,
+            contentHtml = contentHtml,
+            contentText = contentText
+        )
+    )
+
+    suspend fun deleteDraft(id: Long) {
+        draftDao.deleteDraft(id)
+    }
+
+    suspend fun deleteDraftsForTopic(topicId: String) {
+        draftDao.deleteDraftsForTopic(topicId)
+    }
 
     /**
      * Gündem, Bugün ve Olaylar sekmeleri birbirinden tamamen bağımsız StateFlow / PagingFlow
@@ -1551,6 +1586,9 @@ class EksinViewModel @Inject constructor(
                 ).fold(
                     onSuccess = {
                         _entrySubmitState.value = ActionSubmitState.Success("Entry gönderildi")
+                        viewModelScope.launch {
+                            runCatching { draftDao.deleteDraftsForTopic(topicId) }
+                        }
                         refreshCurrentTopicPage()
                     },
                     onFailure = { error ->
@@ -1795,7 +1833,8 @@ class EksinViewModel @Inject constructor(
                         userAgentProvider = container.userAgentProvider,
                         webViewFetchBridge = container.webViewFetchBridge,
                         cloudflareManager = container.cloudflareManager,
-                        geminiHelper = container.geminiHelper
+                        geminiHelper = container.geminiHelper,
+                        draftDao = container.draftDao
                     ) as T
                 }
             }

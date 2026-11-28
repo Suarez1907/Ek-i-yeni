@@ -25,6 +25,34 @@ data class BookmarkedEntryEntity(
     val savedAtMs: Long = System.currentTimeMillis()
 )
 
+@Entity(tableName = "drafts")
+data class DraftEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val topicId: String,
+    val topicTitle: String,
+    val contentHtml: String,
+    val contentText: String,
+    val savedAtMs: Long = System.currentTimeMillis()
+)
+
+@Dao
+interface DraftDao {
+    @Query("SELECT * FROM drafts ORDER BY savedAtMs DESC")
+    fun observeDrafts(): Flow<List<DraftEntity>>
+
+    @Query("SELECT * FROM drafts WHERE topicId = :topicId ORDER BY savedAtMs DESC")
+    fun observeDraftsForTopic(topicId: String): Flow<List<DraftEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertDraft(draft: DraftEntity): Long
+
+    @Query("DELETE FROM drafts WHERE id = :id")
+    suspend fun deleteDraft(id: Long)
+
+    @Query("DELETE FROM drafts WHERE topicId = :topicId")
+    suspend fun deleteDraftsForTopic(topicId: String)
+}
+
 @Dao
 interface EksinDao {
     @Query("SELECT * FROM bookmarked_entries ORDER BY savedAtMs DESC")
@@ -43,14 +71,16 @@ interface EksinDao {
 @Database(
     entities = [
         TopicReadStateEntity::class,
-        BookmarkedEntryEntity::class
+        BookmarkedEntryEntity::class,
+        DraftEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun readStateDao(): ReadStateDao
     abstract fun eksinDao(): EksinDao
+    abstract fun draftDao(): DraftDao
 
     companion object {
         /**
@@ -96,6 +126,27 @@ abstract class AppDatabase : RoomDatabase() {
                         `favoriteCount` INTEGER NOT NULL,
                         `savedAtMs` INTEGER NOT NULL,
                         PRIMARY KEY(`entryId`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
+        /**
+         * v2 -> v3 geçişi: kullanıcının yazarken otomatik kaydedilen entry taslaklarını
+         * (`drafts`) tutan tabloyu ekler. Mevcut tablolara dokunmaz.
+         */
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `drafts` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `topicId` TEXT NOT NULL,
+                        `topicTitle` TEXT NOT NULL,
+                        `contentHtml` TEXT NOT NULL,
+                        `contentText` TEXT NOT NULL,
+                        `savedAtMs` INTEGER NOT NULL
                     )
                     """.trimIndent()
                 )
