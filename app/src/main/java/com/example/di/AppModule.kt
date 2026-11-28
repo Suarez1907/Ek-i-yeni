@@ -74,6 +74,7 @@ object AppModule {
         val database = provideAppDatabase(appContext)
         val readStateDao = provideReadStateDao(database)
         val eksinDao = provideEksinDao(database)
+        val draftDao = database.draftDao()
         val parser = EksiParser()
         val repository = EksiRepository(
             webViewFetchBridge = webViewFetchBridge,
@@ -100,7 +101,8 @@ object AppModule {
             userAgentProvider = userAgentProvider,
             webViewFetchBridge = webViewFetchBridge,
             cloudflareManager = cloudflareManager,
-            geminiHelper = geminiHelper
+            geminiHelper = geminiHelper,
+            draftDao = draftDao
         )
     }
 
@@ -161,7 +163,7 @@ object AppModule {
             AppDatabase::class.java,
             "eksin_oled.db"
         )
-            .addMigrations(AppDatabase.MIGRATION_1_2)
+            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3)
             .build()
     }
 
@@ -181,5 +183,6 @@ data class EksinServiceContainer(
     val userAgentProvider: UserAgentProvider,
     val webViewFetchBridge: WebViewFetchBridge,
     val cloudflareManager: CloudflareChallengeManager,
-    val geminiHelper: GeminiHelper
+    val geminiHelper: GeminiHelper,
+    val draftDao: com.example.data.local.DraftDao
 )
