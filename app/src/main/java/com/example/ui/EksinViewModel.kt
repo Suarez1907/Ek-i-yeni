@@ -1909,6 +1909,5 @@ class EksinViewModel @Inject constructor(
         private const val PREFS_READ_TOPIC_COUNTS = "eksin_read_topic_counts_prefs"
 
         private const val MEMORY_TRIM_KEY = "EksinViewModel"
-            }
     }
 }
