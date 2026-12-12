@@ -78,6 +78,10 @@ class EksiRepository @Inject constructor(
 
     private val repositoryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    init {
+        com.example.util.MemoryTrimRegistry.register("EksiRepository") { clearMemoryCaches() }
+    }
+
     /**
      * DEBE ve Dönemsel Enler entry'lerinin beğeni (`data-favorite-count`) ve yazar bilgilerini
      * tekrar tekrar ağdan çekmemek için tutulan bellek içi (in-memory) önbellekler.

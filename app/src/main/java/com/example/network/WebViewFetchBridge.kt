@@ -105,6 +105,10 @@ class WebViewFetchBridge @Inject constructor(
     private val cloudflareManager: CloudflareChallengeManager
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    init {
+        com.example.util.MemoryTrimRegistry.register("WebViewFetchBridge") { clearMemoryCaches() }
+    }
     private val loadUrlMutex = Mutex()
     private val originInitMutex = Mutex()
 

@@ -7,7 +7,7 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
-import com.example.di.AppModule
+import com.example.util.MemoryTrimRegistry
 import com.example.util.PerfLog
 import dagger.hilt.android.HiltAndroidApp
 
@@ -18,8 +18,7 @@ class EksinApplication : Application(), ComponentCallbacks2, ImageLoaderFactory 
         val startMs = SystemClock.elapsedRealtime()
         appLaunchStartRealtimeMs = startMs
         super.onCreate()
-        // Cold start performansını korumak için AppModule.getContainer(this) burada ÇAĞRILMAZ.
-        // Bağımlılıklar ilk erişimde tembel (lazy) olarak başlatılır.
+        // Bağımlılıklar Hilt ile ilk erişimde oluşturulur; burada hiçbir şey zorla başlatılmaz.
         PerfLog.logDuration("Application.onCreate", SystemClock.elapsedRealtime() - startMs)
     }
 
@@ -29,13 +28,13 @@ class EksinApplication : Application(), ComponentCallbacks2, ImageLoaderFactory 
             level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
             level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
         ) {
-            AppModule.clearMemoryCachesIfInitialized()
+            MemoryTrimRegistry.trimAll()
         }
     }
 
     override fun onLowMemory() {
         super.onLowMemory()
-        AppModule.clearMemoryCachesIfInitialized()
+        MemoryTrimRegistry.trimAll()
     }
 
     override fun newImageLoader(): ImageLoader {
