@@ -389,4 +389,28 @@ class ExampleUnitTest {
         assertFalse(com.example.network.WebViewFetchBridge.isTrustedEksiBaseUrl("http://eksisozluk.com"))
         assertFalse(com.example.network.WebViewFetchBridge.isTrustedEksiBaseUrl("https://eksisozluk.com@example.net"))
     }
+
+    @Test
+    fun containsSpoilerMarker_detectsEksiSpoilerBlocks() {
+        assertTrue(EksiParser.containsSpoilerMarker("--- spoiler --- katil uşak --- spoiler ---"))
+        assertTrue(EksiParser.containsSpoilerMarker("--- `spoiler` ---\nson sahne"))
+        assertFalse(EksiParser.containsSpoilerMarker("bu entry'de spoiler yok"))
+    }
+
+    @Test
+    fun blockListStore_normalizesAuthorsAndTopics() {
+        assertEquals("ısparta", com.example.data.local.BlockListStore.normalize("  ISPARTA "))
+        assertEquals("ssg", com.example.data.local.BlockListStore.normalize("@ssg"))
+        assertEquals("iki kelime", com.example.data.local.BlockListStore.normalize("İki   Kelime"))
+    }
+
+    @Test
+    fun blockListStore_persistsBlockedAuthors() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val store = com.example.data.local.BlockListStore(context)
+        store.blockAuthor("@Ornek Yazar")
+        assertTrue(com.example.data.local.BlockListStore(context).isAuthorBlocked("ornek yazar"))
+        store.unblockAuthor("ornek yazar")
+        assertFalse(com.example.data.local.BlockListStore(context).isAuthorBlocked("ornek yazar"))
+    }
 }

@@ -43,6 +43,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Favorite
@@ -56,6 +57,7 @@ import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
@@ -116,6 +118,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.compose.SubcomposeAsyncImage
+import com.example.data.local.BlockListStore
 import com.example.ai.GeminiAnalysisMode
 import com.example.data.model.ActionSubmitState
 import com.example.data.model.EntryItem
@@ -183,6 +186,7 @@ fun TopicDetailScreen(
     val activeFilterMode by viewModel.topicFilterMode.collectAsStateWithLifecycle()
     val inTopicQuery by viewModel.inTopicSearchQuery.collectAsStateWithLifecycle()
     val authorFilter by viewModel.authorFilterInTopic.collectAsStateWithLifecycle()
+    val blockedAuthors by viewModel.blockedAuthors.collectAsStateWithLifecycle()
     val favoritedIds by viewModel.favoritedEntryIds.collectAsStateWithLifecycle()
     val bkzPreviewState by viewModel.bkzPreviewState.collectAsStateWithLifecycle()
     val geminiStreamState by viewModel.geminiStreamState.collectAsStateWithLifecycle()
@@ -226,10 +230,15 @@ fun TopicDetailScreen(
     val isWaybackArchiveActive = metadata?.isFromWaybackArchive == true ||
         lastContentSource == ContentSource.WAYBACK_ARCHIVE
 
-    val currentEntries: List<EntryItem> = remember(pageUiState, metadata, authorFilter) {
-        val rawEntries = when (val state = pageUiState) {
+    val currentEntries: List<EntryItem> = remember(pageUiState, metadata, authorFilter, blockedAuthors) {
+        val allEntries = when (val state = pageUiState) {
             is TopicPageUiState.Success -> state.entries
             else -> metadata?.entries.orEmpty()
+        }
+        val rawEntries = if (blockedAuthors.isEmpty()) {
+            allEntries
+        } else {
+            allEntries.filter { BlockListStore.normalize(it.author) !in blockedAuthors }
         }
         if (authorFilter.isNullOrBlank()) {
             rawEntries
@@ -474,6 +483,28 @@ fun TopicDetailScreen(
                         }
                     },
                     actions = {
+                        IconButton(
+                            onClick = {
+                                viewModel.blockTopic(topic.title)
+                                coroutineScope.launch {
+                                    val result = snackbarHostState.showSnackbar(
+                                        message = "Bu başlık listelerde gizlenecek",
+                                        actionLabel = "Geri al",
+                                        duration = SnackbarDuration.Short
+                                    )
+                                    if (result == SnackbarResult.ActionPerformed) {
+                                        viewModel.unblockTopic(topic.title)
+                                    }
+                                }
+                            }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.VisibilityOff,
+                                contentDescription = "Bu başlığı listelerde gizle",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                         IconButton(
                             onClick = { viewModel.openThemeDialog() },
                             modifier = Modifier.testTag("topic_detail_theme_button")
@@ -904,6 +935,20 @@ fun TopicDetailScreen(
                                         topicTitle = "${entry.topicTitle} (#${entry.id})",
                                         entries = listOf(entry)
                                     )
+                                },
+                                onBlockAuthor = {
+                                    val author = entry.author
+                                    viewModel.blockAuthor(author)
+                                    coroutineScope.launch {
+                                        val result = snackbarHostState.showSnackbar(
+                                            message = "@$author gizlendi",
+                                            actionLabel = "Geri al",
+                                            duration = SnackbarDuration.Short
+                                        )
+                                        if (result == SnackbarResult.ActionPerformed) {
+                                            viewModel.unblockAuthor(author)
+                                        }
+                                    }
                                 }
                             )
                         }
@@ -981,8 +1026,11 @@ fun SwipeableEntryOledCard(
     onShareEntry: () -> Unit,
     onBkzClick: (String) -> Unit,
     onExternalUrlClick: (String) -> Unit,
-    onSummarizeSingle: () -> Unit
+    onSummarizeSingle: () -> Unit,
+    onBlockAuthor: () -> Unit = {}
 ) {
+    val hasSpoiler = remember(entry.id) { EksiParser.containsSpoilerMarker(entry.plainText) }
+    var spoilerRevealed by remember(entry.id) { mutableStateOf(false) }
     val dismissState = rememberSwipeToDismissBoxState(
         confirmValueChange = { targetValue ->
             when (targetValue) {
@@ -1116,12 +1164,37 @@ fun SwipeableEntryOledCard(
                                 modifier = Modifier.size(16.dp)
                             )
                         }
+                        IconButton(
+                            onClick = onBlockAuthor,
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Block,
+                                contentDescription = "Bu yazarı gizle",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
                     }
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                ClickableText(
+                if (hasSpoiler && !spoilerRevealed) {
+                    Surface(
+                        onClick = { spoilerRevealed = true },
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Spoiler içeriyor, göstermek için dokun",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 14.dp)
+                        )
+                    }
+                } else ClickableText(
                     text = entry.annotatedContent,
                     style = TextStyle(
                         color = OledTopicUnread,
@@ -1155,7 +1228,7 @@ fun SwipeableEntryOledCard(
                     }
                 )
 
-                if (inlineImageUrls.isNotEmpty()) {
+                if (inlineImageUrls.isNotEmpty() && (!hasSpoiler || spoilerRevealed)) {
                     Spacer(modifier = Modifier.height(12.dp))
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         inlineImageUrls.forEach { imageUrl ->
