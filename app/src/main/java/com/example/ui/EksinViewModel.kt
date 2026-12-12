@@ -9,6 +9,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.paging.PagingData
 import androidx.paging.cachedIn
+import androidx.paging.filter
 import com.example.ai.GeminiAnalysisMode
 import com.example.ai.GeminiHelper
 import com.example.ai.GeminiImageGenerationResult
@@ -156,6 +157,16 @@ class EksinViewModel @Inject constructor(
 
     private val _lastSeenEntryCounts = MutableStateFlow<Map<String, Int>>(loadSavedReadCountsFromPrefs())
     val lastSeenEntryCounts: StateFlow<Map<String, Int>> = _lastSeenEntryCounts.asStateFlow()
+
+    // Gizlenen yazarlar ve başlıklar (cihazda saklanır).
+    private val blockListStore = com.example.data.local.BlockListStore(appContext)
+    val blockedAuthors: StateFlow<Set<String>> = blockListStore.blockedAuthors
+    val blockedTopics: StateFlow<Set<String>> = blockListStore.blockedTopics
+
+    fun blockAuthor(author: String) = blockListStore.blockAuthor(author)
+    fun unblockAuthor(author: String) = blockListStore.unblockAuthor(author)
+    fun blockTopic(title: String) = blockListStore.blockTopic(title)
+    fun unblockTopic(title: String) = blockListStore.unblockTopic(title)
 
     // 4. ARAYÜZ RENK / TEMA SEÇENEĞİ (OLED Siyah, Koyu Gri, Klasik Beyaz)
     private val _themeMode = MutableStateFlow(ThemePreferencesManager.loadSavedTheme(appContext))
@@ -395,6 +406,11 @@ class EksinViewModel @Inject constructor(
                 repository.getGundemTopicsPager()
             }
             .cachedIn(viewModelScope)
+            .combine(blockListStore.blockedTopics) { data, blocked ->
+                if (blocked.isEmpty()) data else data.filter { topic ->
+                    com.example.data.local.BlockListStore.normalize(topic.title) !in blocked
+                }
+            }
 
     // Sekmeler yalnızca ilk kez açıldıklarında yüklenir. Uygulama açılışında tüm sekmelerin
     // aynı anda ağ isteği yapması ilk ekranı yavaşlatıyordu.
@@ -427,6 +443,11 @@ class EksinViewModel @Inject constructor(
                     repository.getBugunTopicsPager()
                 }
         }.cachedIn(viewModelScope)
+            .combine(blockListStore.blockedTopics) { data, blocked ->
+                if (blocked.isEmpty()) data else data.filter { topic ->
+                    com.example.data.local.BlockListStore.normalize(topic.title) !in blocked
+                }
+            }
 
     val olaylarTopicsPagingFlow: Flow<PagingData<TopicItem>> =
         gatedByTab(TAB_OLAYLAR) {
@@ -435,6 +456,11 @@ class EksinViewModel @Inject constructor(
                     repository.getOlaylarTopicsPager()
                 }
         }.cachedIn(viewModelScope)
+            .combine(blockListStore.blockedTopics) { data, blocked ->
+                if (blocked.isEmpty()) data else data.filter { topic ->
+                    com.example.data.local.BlockListStore.normalize(topic.title) !in blocked
+                }
+            }
 
     val leftFramePagingFlow: Flow<PagingData<TopicItem>> =
         combine(_selectedSection, _refreshTrigger) { section, _ -> section }
@@ -453,6 +479,11 @@ class EksinViewModel @Inject constructor(
                     repository.getChannelTopicsPager(channel)
                 }
         }.cachedIn(viewModelScope)
+            .combine(blockListStore.blockedTopics) { data, blocked ->
+                if (blocked.isEmpty()) data else data.filter { topic ->
+                    com.example.data.local.BlockListStore.normalize(topic.title) !in blocked
+                }
+            }
 
     val searchTopicsPagingFlow: Flow<PagingData<TopicItem>> =
         gatedByTab(TAB_ARAMA) {
@@ -461,6 +492,11 @@ class EksinViewModel @Inject constructor(
                     repository.getSearchTopicsPager(filter)
                 }
         }.cachedIn(viewModelScope)
+            .combine(blockListStore.blockedTopics) { data, blocked ->
+                if (blocked.isEmpty()) data else data.filter { topic ->
+                    com.example.data.local.BlockListStore.normalize(topic.title) !in blocked
+                }
+            }
 
     init {
         AppModule.registerViewModelCacheCleaner {

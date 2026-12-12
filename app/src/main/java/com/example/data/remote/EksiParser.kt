@@ -1765,6 +1765,13 @@ class EksiParser @Inject constructor() {
     }
 
     companion object {
+        private val SPOILER_MARKER_REGEX =
+            Regex("-{2,}\\s*`?\\s*spoiler\\s*`?\\s*-{2,}", RegexOption.IGNORE_CASE)
+
+        /** Ekşi'deki "--- `spoiler` ---" işaretini içeren entry'leri bulur. */
+        fun containsSpoilerMarker(plainText: String): Boolean =
+            SPOILER_MARKER_REGEX.containsMatchIn(plainText)
+
         const val BASE_URL = WebViewCookieJar.DEFAULT_BASE_URL
 
         const val TAG_BKZ = "BKZ_TOPIC"

@@ -55,7 +55,11 @@ fun SettingsBottomSheet(
     onClearApiKey: () -> Unit,
     onOpenThemeSelector: () -> Unit,
     onOpenCloudflare: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    blockedAuthors: Set<String> = emptySet(),
+    blockedTopics: Set<String> = emptySet(),
+    onUnblockAuthor: (String) -> Unit = {},
+    onUnblockTopic: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     var fontScale by remember { mutableStateOf(1f) }
@@ -294,6 +298,22 @@ fun SettingsBottomSheet(
                 }
             }
 
+            SettingsCard(title = "Gizlenenler") {
+                if (blockedAuthors.isEmpty() && blockedTopics.isEmpty()) {
+                    Text(
+                        text = "Gizlediğin yazar veya başlık yok.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                blockedAuthors.sorted().forEach { author ->
+                    BlockedItemRow(label = "@$author", onUnblock = { onUnblockAuthor(author) })
+                }
+                blockedTopics.sorted().forEach { title ->
+                    BlockedItemRow(label = title, onUnblock = { onUnblockTopic(title) })
+                }
+            }
+
             SettingsCard(title = "Bağlantı & Cloudflare") {
                 SettingsActionRow(
                     title = "Doğrulama durumu",
@@ -374,5 +394,24 @@ private fun SettingsActionRow(
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.primary
         )
+    }
+}
+
+@Composable
+private fun BlockedItemRow(label: String, onUnblock: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f)
+        )
+        TextButton(onClick = onUnblock) {
+            Text(text = "Göster", style = MaterialTheme.typography.labelLarge)
+        }
     }
 }

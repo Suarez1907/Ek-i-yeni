@@ -298,6 +298,9 @@ fun MainScaffold(
         )
     }
 
+    val blockedAuthorsForSettings by viewModel.blockedAuthors.collectAsStateWithLifecycle()
+    val blockedTopicsForSettings by viewModel.blockedTopics.collectAsStateWithLifecycle()
+
     if (showSettingsSheet) {
         SettingsBottomSheet(
             isUserLoggedIn = profileIsUserLoggedIn,
@@ -306,6 +309,10 @@ fun MainScaffold(
             savedApiKey = geminiApiKey,
             currentThemeTitle = themeMode.title,
             hasCfClearance = hasCfClearance,
+            blockedAuthors = blockedAuthorsForSettings,
+            blockedTopics = blockedTopicsForSettings,
+            onUnblockAuthor = { viewModel.unblockAuthor(it) },
+            onUnblockTopic = { viewModel.unblockTopic(it) },
             onOpenLogin = {
                 showSettingsSheet = false
                 viewModel.openUserLogin()
