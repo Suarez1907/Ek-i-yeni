@@ -44,6 +44,10 @@ jobs:
       - name: Build Debug APK with Gradle
         run: gradle assembleDebug --no-daemon
 
+      # Release derlemesini (R8 küçültme dahil) imzasız olarak doğrular.
+      - name: Check Release Build (R8, unsigned)
+        run: gradle assembleRelease --no-daemon
+
       - name: Upload app-debug.apk as Artifact
         uses: actions/upload-artifact@v4
         with:

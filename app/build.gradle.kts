@@ -52,7 +52,9 @@ android {
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
             }
-            isMinifyEnabled = false
+            // R8 kod küçültme ve kullanılmayan kaynakları çıkarma: daha küçük ve hızlı APK.
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -97,6 +99,8 @@ dependencies {
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.coil.compose)
+    // Açılışta sık kullanılan kodun önceden derlenmesi için (baseline-prof.txt).
+    implementation(libs.androidx.profileinstaller)
 
     // Network & HTML Parsing
     implementation(libs.okhttp)

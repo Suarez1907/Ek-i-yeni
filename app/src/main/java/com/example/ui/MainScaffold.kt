@@ -210,6 +210,20 @@ fun MainScaffold(
     val gundemPagingItems = viewModel.gundemTopicsPagingFlow.collectAsLazyPagingItems()
     val bugunPagingItems = viewModel.bugunTopicsPagingFlow.collectAsLazyPagingItems()
     val isBugunApproximate by viewModel.isBugunApproximate.collectAsStateWithLifecycle()
+
+    // Sekme verisi yalnızca sekme ilk açıldığında yüklenir.
+    LaunchedEffect(currentDestination, selectedSection) {
+        when (currentDestination) {
+            MainNavDestination.GUNDEM -> if (selectedSection == LeftFrameSection.OLAYLAR) {
+                viewModel.markTabVisible(EksinViewModel.TAB_OLAYLAR)
+            }
+            MainNavDestination.BUGUN -> viewModel.markTabVisible(EksinViewModel.TAB_BUGUN)
+            MainNavDestination.KANALLAR -> viewModel.markTabVisible(EksinViewModel.TAB_KANALLAR)
+            MainNavDestination.DEBE_ENLER -> viewModel.markTabVisible(EksinViewModel.TAB_DEBE)
+            MainNavDestination.ARAMA -> viewModel.markTabVisible(EksinViewModel.TAB_ARAMA)
+            MainNavDestination.PROFIL -> Unit
+        }
+    }
     val olaylarPagingItems = viewModel.olaylarTopicsPagingFlow.collectAsLazyPagingItems()
     val channelPagingItems = viewModel.channelTopicsPagingFlow.collectAsLazyPagingItems()
     val searchPagingItems = viewModel.searchTopicsPagingFlow.collectAsLazyPagingItems()

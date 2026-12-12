@@ -106,10 +106,33 @@ class WebViewCookieJar @Inject constructor() : CookieJar {
         for (cookie in cookies) {
             manager.setCookie(urlString, cookie.toString())
         }
+        scheduleDebouncedFlush(manager)
+    }
+
+    private val flushScheduled = AtomicBoolean(false)
+    private val flushHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+
+    /**
+     * Her yanıtta diske yazmak yerine çerezleri kısa bir gecikmeyle toplu olarak yazar.
+     * Aynı anda gelen çok sayıda yanıt tek bir disk yazımına dönüşür.
+     */
+    private fun scheduleDebouncedFlush(manager: CookieManager) {
+        if (!flushScheduled.compareAndSet(false, true)) return
         try {
-            manager.flush()
+            flushHandler.postDelayed({
+                flushScheduled.set(false)
+                try {
+                    manager.flush()
+                } catch (e: Throwable) {
+                    Log.w(TAG, "CookieManager.flush() uyarısı: ${e.message}")
+                }
+            }, COOKIE_FLUSH_DEBOUNCE_MS)
         } catch (e: Throwable) {
-            Log.w(TAG, "CookieManager.flush() uyarısı: ${e.message}")
+            flushScheduled.set(false)
+            try {
+                manager.flush()
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -306,6 +329,7 @@ class WebViewCookieJar @Inject constructor() : CookieJar {
         private const val TAG = "WebViewCookieJar"
         const val DEFAULT_BASE_URL = "https://eksisozluk.com"
         const val CF_CLEARANCE_COOKIE = "cf_clearance"
+        private const val COOKIE_FLUSH_DEBOUNCE_MS = 2_000L
 
         private val AUTHENTICATION_COOKIE_NAMES = setOf(
             "a",
