@@ -40,7 +40,7 @@ import com.example.data.model.TopicFilterMode
 import com.example.data.model.TopicItem
 import com.example.data.model.TopicPageData
 import com.example.data.repository.EksiRepository
-import com.example.di.AppModule
+import com.example.util.MemoryTrimRegistry
 import com.example.network.CloudflareChallengeEvent
 import com.example.network.CloudflareChallengeManager
 import com.example.network.ContentSource
@@ -499,7 +499,7 @@ class EksinViewModel @Inject constructor(
             }
 
     init {
-        AppModule.registerViewModelCacheCleaner {
+        MemoryTrimRegistry.register(MEMORY_TRIM_KEY) {
             pageMemoryCache.clear()
         }
         repository.setUserLoggedInState(_hasUserSession.value)
@@ -1892,6 +1892,11 @@ class EksinViewModel @Inject constructor(
         }
     }
 
+    override fun onCleared() {
+        MemoryTrimRegistry.unregister(MEMORY_TRIM_KEY)
+        super.onCleared()
+    }
+
     companion object {
         const val TAB_GUNDEM = "gundem"
         const val TAB_BUGUN = "bugun"
@@ -1903,22 +1908,7 @@ class EksinViewModel @Inject constructor(
         private const val TAG = "EksinViewModel"
         private const val PREFS_READ_TOPIC_COUNTS = "eksin_read_topic_counts_prefs"
 
-        fun provideFactory(context: Context): androidx.lifecycle.ViewModelProvider.Factory =
-            object : androidx.lifecycle.ViewModelProvider.Factory {
-                @Suppress("UNCHECKED_CAST")
-                override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                    val container = AppModule.getContainer(context)
-                    return EksinViewModel(
-                        appContext = container.appContext,
-                        repository = container.repository,
-                        cookieJar = container.cookieJar,
-                        userAgentProvider = container.userAgentProvider,
-                        webViewFetchBridge = container.webViewFetchBridge,
-                        cloudflareManager = container.cloudflareManager,
-                        geminiHelper = container.geminiHelper,
-                        draftDao = container.draftDao
-                    ) as T
-                }
+        private const val MEMORY_TRIM_KEY = "EksinViewModel"
             }
     }
 }
