@@ -5,10 +5,13 @@ on:
     branches: [ "main", "master" ]
   pull_request:
     branches: [ "main", "master" ]
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 jobs:
   build:
+    # Tessera VPS taslak PR'ı yerelde doğruladıysa ağır işi atla; hazır olunca çalışır.
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft || !contains(github.event.pull_request.body, '<!-- tessera:local-verified -->') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
