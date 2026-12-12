@@ -115,6 +115,11 @@ class EksiRepository @Inject constructor(
     private val _isBugunLoading = MutableStateFlow(false)
     val isBugunLoading: StateFlow<Boolean> = _isBugunLoading.asStateFlow()
 
+    // Gerçek "bugün" listesi alınamadığında gündem/kanal başlıklarıyla doldurulan
+    // yaklaşık liste gösterildiğini arayüze bildirir; kullanıcı bunun gerçek liste olmadığını görür.
+    private val _isBugunApproximate = MutableStateFlow(false)
+    val isBugunApproximate: StateFlow<Boolean> = _isBugunApproximate.asStateFlow()
+
     @Volatile
     private var activeBugunPagingSource: BugunTopicsPagingSource? = null
 
@@ -159,9 +164,10 @@ class EksiRepository @Inject constructor(
                 val name = segment.substringBefore('=').trim()
                 val value = segment.substringAfter('=', "").trim()
                 value.isNotEmpty() && (
+                    // "iq" anonim ziyaretçilere de verilir; oturum göstergesi sayılmaz
+                    // (WebViewCookieJar.hasActiveUserSession ile aynı kural).
                     name.equals("a", ignoreCase = true) ||
-                        name.equals(".ASPXAUTH", ignoreCase = true) ||
-                        name.equals("iq", ignoreCase = true)
+                        name.equals(".ASPXAUTH", ignoreCase = true)
                     )
             }
         } catch (_: Throwable) {
@@ -302,8 +308,12 @@ class EksiRepository @Inject constructor(
                 if (safePage == 1) {
                     _bugunTopics.value = filteredBugun
                     _isBugunLoading.value = false
+                    _isBugunApproximate.value = false
                 }
                 return@withContext filteredBugun
+            }
+            if (safePage == 1) {
+                _isBugunApproximate.value = true
             }
 
             // 1c & 2) `/basliklar/bugun` boş veya Gündem ile aynı döndüğünde:
@@ -430,9 +440,22 @@ class EksiRepository @Inject constructor(
             inFlightBugunPageJobs[safePage] = enrichmentJob
             enrichmentJob.invokeOnCompletion {
                 inFlightBugunPageJobs.remove(safePage, enrichmentJob)
+                // İş iptal edilir ya da hata ile biterse bekleyen çağıran sonsuza kadar
+                // asılı kalmasın: önbellekteki listeyle (yoksa boş) tamamla.
+                if (!firstReadyDeferred.isCompleted) {
+                    if (safePage == 1 && inFlightBugunPageJobs[safePage] == null) {
+                        _isBugunLoading.value = false
+                    }
+                    firstReadyDeferred.complete(bugunPageCache[safePage]?.items ?: emptyList())
+                }
             }
 
             firstReadyDeferred.await()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            if (safePage == 1) {
+                _isBugunLoading.value = false
+            }
+            throw e
         } catch (e: Throwable) {
             if (safePage == 1) {
                 _isBugunLoading.value = false
@@ -958,65 +981,30 @@ class EksiRepository @Inject constructor(
                 WebViewCookieJar.DEFAULT_BASE_URL
             }.trimEnd('/')
 
-            val fullPageUrl = "$baseDomain/debe?_=${System.currentTimeMillis()}"
-            val fullPageHtml = runCatching {
-                webViewFetchBridge.fetchHtml(rawUrl = fullPageUrl, isAjax = false)
-            }.getOrDefault("")
-            val parsedFull = withContext(Dispatchers.Default) {
-                eksiParser.parseDebeEntriesList(fullPageHtml)
-            }
-
-            val ajaxUrl = "$baseDomain/debe?_=${System.currentTimeMillis()}"
-            val ajaxHtml = runCatching {
-                webViewFetchBridge.fetchHtml(rawUrl = ajaxUrl, isAjax = true)
-            }.getOrDefault("")
-            val parsedAjax = withContext(Dispatchers.Default) {
-                eksiParser.parseDebeEntriesList(ajaxHtml)
-            }
-
-            val fullEntryCount = parsedFull.count { !it.entryId.isNullOrBlank() }
-            val ajaxEntryCount = parsedAjax.count { !it.entryId.isNullOrBlank() }
-
-            val bestList = when {
-                fullEntryCount > ajaxEntryCount && parsedFull.isNotEmpty() -> parsedFull
-                ajaxEntryCount > fullEntryCount && parsedAjax.isNotEmpty() -> parsedAjax
-                parsedFull.size >= parsedAjax.size && parsedFull.isNotEmpty() -> parsedFull
-                parsedAjax.isNotEmpty() -> parsedAjax
-                else -> emptyList()
-            }
-
-            if (bestList.isNotEmpty()) {
-                return@withContext Result.success(
-                    sortDebeItemsByFavoriteCount(
-                        bestList.map { applyCachedFavoriteMetadata(it) }
-                    )
-                )
-            }
-
-            val fallbackUrl = "$baseDomain/basliklar/debe?_=${System.currentTimeMillis()}"
-            val fallbackHtml = webViewFetchBridge.fetchHtml(rawUrl = fallbackUrl, isAjax = true)
-            val parsedFallback = withContext(Dispatchers.Default) {
-                eksiParser.parseDebeEntriesList(fallbackHtml)
-            }
-            Result.success(
-                sortDebeItemsByFavoriteCount(
-                    parsedFallback.map { applyCachedFavoriteMetadata(it) }
-                )
+            // Önce tam sayfa bir kez çekilir. Yalnızca boş dönerse AJAX ve /basliklar/debe denenir;
+            // böylece normal durumda tek bir ağ isteği yapılır.
+            val candidates = listOf(
+                "$baseDomain/debe" to false,
+                "$baseDomain/debe" to true,
+                "$baseDomain/basliklar/debe" to true
             )
+            for ((url, isAjax) in candidates) {
+                val html = runCatching {
+                    webViewFetchBridge.fetchHtml(rawUrl = url, isAjax = isAjax)
+                }.getOrDefault("")
+                if (html.isBlank()) continue
+                val parsed = withContext(Dispatchers.Default) {
+                    eksiParser.parseDebeEntriesList(html)
+                }
+                if (parsed.isNotEmpty()) {
+                    // Resmî DEBE sırası korunur (beğeni sayısına göre yeniden sıralanmaz).
+                    return@withContext Result.success(parsed.map { applyCachedFavoriteMetadata(it) })
+                }
+            }
+            Result.success(emptyList())
         } catch (e: Throwable) {
             Result.failure(e)
         }
-    }
-
-    private fun sortDebeItemsByFavoriteCount(
-        items: List<RankedTopicOrEntryItem>
-    ): List<RankedTopicOrEntryItem> {
-        return items
-            .sortedWith(
-                compareByDescending<RankedTopicOrEntryItem> { it.favoriteCount }
-                    .thenBy { it.rank }
-            )
-            .mapIndexed { index, item -> item.copy(rank = index + 1) }
     }
 
     /**
@@ -1177,15 +1165,15 @@ class EksiRepository @Inject constructor(
                             fallbackPage = 1
                         )
 
-                        var recent2026Entries = parsedDailyPage.entries.filter { entry ->
+                        var recentEntries = parsedDailyPage.entries.filter { entry ->
                             entry.id.isNotBlank() &&
                                 entry.id.all { it.isDigit() } &&
                                 entry.favoriteCount > 0 &&
-                                eksiParser.isRecent2026EntryDate(entry.date)
+                                eksiParser.isRecentEntryDate(entry.date)
                         }
                         var resolvedPageTitle = parsedDailyPage.topicTitle
 
-                        if (recent2026Entries.isEmpty()) {
+                        if (recentEntries.isEmpty()) {
                             val popularUrl = "$cleanUrl?a=popular"
                             val popularHtml = webViewFetchBridge.fetchHtml(rawUrl = popularUrl, isAjax = false)
                             val parsedPopularPage = eksiParser.parseTopicPage(
@@ -1194,15 +1182,15 @@ class EksiRepository @Inject constructor(
                                 fallbackPage = 1
                             )
                             resolvedPageTitle = parsedPopularPage.topicTitle
-                            recent2026Entries = parsedPopularPage.entries.filter { entry ->
+                            recentEntries = parsedPopularPage.entries.filter { entry ->
                                 entry.id.isNotBlank() &&
                                     entry.id.all { it.isDigit() } &&
                                     entry.favoriteCount > 0 &&
-                                    eksiParser.isRecent2026EntryDate(entry.date)
+                                    eksiParser.isRecentEntryDate(entry.date)
                             }
                         }
 
-                        val bestEntry = recent2026Entries.maxByOrNull { it.favoriteCount }
+                        val bestEntry = recentEntries.maxByOrNull { it.favoriteCount }
                         if (bestEntry != null) {
                             val actualTitle = bestEntry.topicTitle
                                 .takeIf { it.isNotBlank() }
@@ -1536,6 +1524,23 @@ class EksiRepository @Inject constructor(
         }
     }
 
+    /**
+     * POST yanıtının giriş sayfası olup olmadığını sıkı biçimde kontrol eder. Yanlış pozitif
+     * başarılı bir gönderimi hata gibi gösterip tekrar gönderime yol açabileceği için yalnızca
+     * giriş adresine yönlenme veya şifre alanı olan giriş formu dikkate alınır.
+     */
+    private fun isLoginFormResponse(finalUrl: String, html: String): Boolean {
+        val path = finalUrl.substringAfter("://", finalUrl).substringAfter('/', "").substringBefore('?').lowercase()
+        if (path == "giris" || path.startsWith("giris/") || path.startsWith("account/login")) return true
+        if (html.isBlank()) return false
+        val lower = html.lowercase()
+        val hasPasswordField = lower.contains("name=\"password\"") || lower.contains("type=\"password\"")
+        val hasLoginForm = lower.contains("id=\"login-form\"") ||
+            lower.contains("action=\"/giris\"") ||
+            lower.contains("action=\"/account/login")
+        return hasPasswordField && hasLoginForm
+    }
+
     private fun isLoginPage(html: String): Boolean {
         if (html.isBlank()) return false
         val lower = html.lowercase()
@@ -1543,6 +1548,22 @@ class EksiRepository @Inject constructor(
             lower.contains("id=\"login-form\"") ||
             lower.contains("loginform") ||
             (lower.contains("şifre") && lower.contains("giriş"))
+    }
+
+    /**
+     * Gönderim sonucu bilinmediğinde metnin sayfada görünüp görünmediğini kontrol eder.
+     * Metnin ilk kısmı, boşluklar sadeleştirilerek sayfa metninde aranır.
+     */
+    private suspend fun isTextVisibleOnPage(pageUrl: String, text: String): Boolean {
+        val snippet = text.replace(Regex("\\s+"), " ").trim().take(60)
+        if (snippet.isBlank()) return false
+        return runCatching {
+            val lastPageUrl = if (pageUrl.contains("?")) "$pageUrl&p=999" else "$pageUrl?p=999"
+            listOf(lastPageUrl, pageUrl).any { url ->
+                val html = webViewFetchBridge.fetchHtml(rawUrl = url, isAjax = false, bypassCache = true)
+                org.jsoup.Jsoup.parse(html).text().replace(Regex("\\s+"), " ").contains(snippet)
+            }
+        }.getOrDefault(false)
     }
 
     private fun extractFormValidationError(html: String): String? {
@@ -1631,6 +1652,23 @@ class EksiRepository @Inject constructor(
             val status = response.statusCode
             val body = response.html
             val validationError = extractFormValidationError(body)
+            if (response.deliveryUnknown) {
+                // Yanıt alınamadı; tekrar göndermek yerine entry'nin başlıkta olup olmadığına bak.
+                return@withContext if (isTextVisibleOnPage(topicUrl, content)) {
+                    Result.success(Unit)
+                } else {
+                    Result.failure(
+                        IllegalStateException(
+                            "Entry'nin gönderildiği doğrulanamadı. Taslak saklandı; başlığı kontrol edip gerekirse tekrar gönder."
+                        )
+                    )
+                }
+            }
+            if (status in 200..399 && validationError == null && isLoginFormResponse(response.finalUrl, body)) {
+                return@withContext Result.failure(
+                    IllegalStateException("Oturum kapanmış görünüyor. Entry gönderilmedi; lütfen tekrar giriş yap.")
+                )
+            }
             if (status in 200..399 && validationError == null) {
                 Result.success(Unit)
             } else {
@@ -1813,6 +1851,18 @@ class EksiRepository @Inject constructor(
             val status = response.statusCode
             val body = response.html
             val validationError = extractFormValidationError(body)
+            if (response.deliveryUnknown) {
+                return@withContext Result.failure(
+                    IllegalStateException(
+                        "Mesajın gönderildiği doğrulanamadı. Tekrar göndermeden önce mesaj kutunu kontrol et."
+                    )
+                )
+            }
+            if (status in 200..399 && validationError == null && isLoginFormResponse(response.finalUrl, body)) {
+                return@withContext Result.failure(
+                    IllegalStateException("Oturum kapanmış görünüyor. Mesaj gönderilmedi; lütfen tekrar giriş yap.")
+                )
+            }
             if (status in 200..399 && validationError == null) {
                 Result.success(Unit)
             } else {

@@ -209,6 +209,7 @@ fun MainScaffold(
 
     val gundemPagingItems = viewModel.gundemTopicsPagingFlow.collectAsLazyPagingItems()
     val bugunPagingItems = viewModel.bugunTopicsPagingFlow.collectAsLazyPagingItems()
+    val isBugunApproximate by viewModel.isBugunApproximate.collectAsStateWithLifecycle()
     val olaylarPagingItems = viewModel.olaylarTopicsPagingFlow.collectAsLazyPagingItems()
     val channelPagingItems = viewModel.channelTopicsPagingFlow.collectAsLazyPagingItems()
     val searchPagingItems = viewModel.searchTopicsPagingFlow.collectAsLazyPagingItems()
@@ -644,7 +645,17 @@ fun MainScaffold(
                             )
                         }
 
-                        MainNavDestination.BUGUN -> {
+                        MainNavDestination.BUGUN -> Column(modifier = Modifier.fillMaxSize()) {
+                            if (isBugunApproximate) {
+                                Text(
+                                    text = "Bugün listesi alınamadı. Yerine gündem ve kanal başlıkları gösteriliyor.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                                )
+                            }
                             TopicPagingList(
                                 pagingItems = bugunPagingItems,
                                 listState = bugunListState,

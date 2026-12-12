@@ -8,6 +8,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
+import androidx.room.Transaction
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
@@ -51,6 +52,25 @@ interface DraftDao {
 
     @Query("DELETE FROM drafts WHERE topicId = :topicId")
     suspend fun deleteDraftsForTopic(topicId: String)
+
+    @Query("SELECT * FROM drafts WHERE topicId = :topicId ORDER BY savedAtMs DESC LIMIT 1")
+    suspend fun getLatestDraftForTopic(topicId: String): DraftEntity?
+
+    @Query("DELETE FROM drafts WHERE topicId = :topicId AND id != :keepId")
+    suspend fun deleteOtherDraftsForTopic(topicId: String, keepId: Long)
+
+    /**
+     * Bir başlık için tek taslak tutar: varsa mevcut satırı günceller, eski kopyaları siler.
+     * Otomatik kaydetme her birkaç saniyede bir çağrıldığı için yeni satır açmak taslak
+     * listesini doldurmaktaydı.
+     */
+    @Transaction
+    suspend fun saveDraftForTopic(draft: DraftEntity): Long {
+        val existing = getLatestDraftForTopic(draft.topicId)
+        val id = upsertDraft(if (existing != null) draft.copy(id = existing.id) else draft.copy(id = 0))
+        deleteOtherDraftsForTopic(draft.topicId, id)
+        return id
+    }
 }
 
 @Dao

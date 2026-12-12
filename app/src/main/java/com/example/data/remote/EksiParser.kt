@@ -308,26 +308,67 @@ class EksiParser @Inject constructor() {
             rankCounter++
         }
 
+        // Resmî DEBE sırası korunur; beğeni sayısı yalnızca gösterilir.
         return result
-            .sortedWith(
-                compareByDescending<RankedTopicOrEntryItem> { it.favoriteCount }
-                    .thenBy { it.rank }
-            )
             .take(50)
             .mapIndexed { index, item -> item.copy(rank = index + 1) }
     }
 
     /**
-     * Entry tarihinin (`.entry-date`) içinde bulunduğumuz güncel yıla (2026) ait olup olmadığını kontrol eder.
-     * 2010-2025 gibi eski yıllara ait entry'leri kesin olarak reddeder.
+     * Başlık içi aramada bir entry'nin aranan kelime(ler)le eşleşip eşleşmediğini Türkçe
+     * büyük/küçük harf kurallarına göre kontrol eder. Birden fazla kelime varsa hepsi aranır.
      */
-    fun isRecent2026EntryDate(dateText: String): Boolean {
+    fun matchesInTopicSearch(author: String, plainText: String, query: String): Boolean {
+        val normalizedQuery = normalizeTurkishForSearch(query)
+        if (normalizedQuery.isBlank()) return true
+        val normalizedAuthor = normalizeTurkishForSearch(author)
+        if (normalizedAuthor == normalizedQuery) return true
+        val haystack = normalizedAuthor + " " + normalizeTurkishForSearch(plainText)
+        return normalizedQuery.split(' ').filter { it.isNotBlank() }.all { haystack.contains(it) }
+    }
+
+    private fun normalizeTurkishForSearch(value: String): String {
+        return value
+            .replace('I', 'ı')
+            .replace('İ', 'i')
+            .lowercase(TURKISH_LOCALE)
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
+    /**
+     * Entry tarihinin (`.entry-date`, ör. "12.12.2026 14:30 ~ 15:02") son [maxAgeDays] gün
+     * içinde yazılıp yazılmadığını kontrol eder. Sabit bir yıla bağlı değildir; yıl değiştiğinde
+     * de doğru çalışır. Tarih okunamazsa entry reddedilir.
+     */
+    fun isRecentEntryDate(
+        dateText: String,
+        nowMillis: Long = System.currentTimeMillis(),
+        maxAgeDays: Int = RECENT_ENTRY_MAX_AGE_DAYS
+    ): Boolean {
         val createdPart = dateText.substringBefore("~").trim()
         if (createdPart.isBlank()) return false
-        if (OLD_YEARS_REGEX.containsMatchIn(createdPart)) {
+        val match = ENTRY_DATE_REGEX.find(createdPart) ?: return false
+        val (dayStr, monthStr, yearStr) = match.destructured
+        val day = dayStr.toIntOrNull() ?: return false
+        val month = monthStr.toIntOrNull() ?: return false
+        val year = yearStr.toIntOrNull() ?: return false
+        if (month !in 1..12 || day !in 1..31) return false
+
+        val calendar = java.util.Calendar.getInstance(ENTRY_TIME_ZONE).apply {
+            isLenient = false
+            clear()
+            set(year, month - 1, day, 0, 0, 0)
+        }
+        val createdMillis = try {
+            calendar.timeInMillis
+        } catch (e: IllegalArgumentException) {
             return false
         }
-        return createdPart.contains("2026")
+        val oneDayMs = 24L * 60L * 60L * 1000L
+        // Saat dilimi farkları nedeniyle bugünün tarihi reddedilmesin diye bir günlük pay bırakılır.
+        if (createdMillis > nowMillis + oneDayMs) return false
+        return nowMillis - createdMillis <= maxAgeDays.toLong() * oneDayMs
     }
 
     /**
@@ -809,15 +850,16 @@ class EksiParser @Inject constructor() {
             lowerReqUrl.contains("a=search") && lowerReqUrl.contains("keywords=") -> {
                 val rawKw = requestedUrl.substringAfter("keywords=", "").substringBefore("&")
                 val decodedKw = try {
-                    Uri.decode(rawKw)
+                    java.net.URLDecoder.decode(rawKw, "UTF-8")
                 } catch (_: Throwable) {
                     rawKw
                 }.removePrefix("@").trim()
                 if (decodedKw.isNotBlank()) {
-                    rawEntries.filter {
-                        it.author.contains(decodedKw, ignoreCase = true) ||
-                            it.plainText.contains(decodedKw, ignoreCase = true)
-                    }.ifEmpty { rawEntries }
+                    // Eşleşme yoksa boş liste döner; arayüz "sonuç yok" gösterir.
+                    // Tüm entry'lere geri dönmek yanlış sonuç gösteriyordu.
+                    rawEntries.filter { entry ->
+                        matchesInTopicSearch(entry.author, entry.plainText, decodedKw)
+                    }
                 } else {
                     rawEntries
                 }
@@ -1729,7 +1771,10 @@ class EksiParser @Inject constructor() {
         const val TAG_HIDDEN_BKZ = "HIDDEN_BKZ_TOPIC"
         const val TAG_EXTERNAL_URL = "EXTERNAL_URL"
 
-        private val OLD_YEARS_REGEX = Regex("\\b(199\\d|200\\d|201\\d|202[0-5])\\b")
+        private val ENTRY_DATE_REGEX = Regex("(\\d{1,2})\\.(\\d{1,2})\\.(\\d{4})")
+        private val ENTRY_TIME_ZONE: java.util.TimeZone = java.util.TimeZone.getTimeZone("Europe/Istanbul")
+        const val RECENT_ENTRY_MAX_AGE_DAYS = 365
+        private val TURKISH_LOCALE: java.util.Locale = java.util.Locale.forLanguageTag("tr-TR")
 
         private val COLOR_BKZ_GREEN = Color(0xFF81C784)
         private val COLOR_HIDDEN_BKZ = Color(0xFFFFB74D)

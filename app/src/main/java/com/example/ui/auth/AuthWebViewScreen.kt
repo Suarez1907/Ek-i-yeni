@@ -1,7 +1,9 @@
 package com.example.ui.auth
 
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.view.View
@@ -168,7 +170,6 @@ fun AuthWebViewScreen(
             (function() {
                 try {
                     var forceComplete = $forceFlag;
-                    var html = document.documentElement ? document.documentElement.outerHTML : '';
                     var hasTopBar = document.querySelector('#top-bar, .sub-navigation') !== null;
                     var hasTopicList = document.querySelector('.topic-list') !== null;
                     var hasEntryList = document.querySelector('#entry-item-list, #title') !== null;
@@ -181,6 +182,11 @@ fun AuthWebViewScreen(
                         titleLower.indexOf('attention required') !== -1;
 
                     var hasRealEksiDom = !isChallengeRunning && (hasTopBar || hasTopicList || hasEntryList);
+                    var onLoginPage = (window.location.pathname || '').indexOf('/giris') === 0;
+                    // Sayfa HTML'i yalnızca doğrulama tamamlanacakken gönderilir; giriş sayfası
+                    // her saniye uygulamaya aktarılmaz.
+                    var html = ((forceComplete || hasRealEksiDom) && !onLoginPage && document.documentElement)
+                        ? document.documentElement.outerHTML : '';
                     if (forceComplete || hasRealEksiDom) {
                         window.EksinAuthDomInspector.onDomInspectionResult(
                             window.location.href || '',
@@ -467,11 +473,14 @@ fun AuthWebViewScreen(
                                 javaScriptEnabled = true
                                 domStorageEnabled = true
                                 databaseEnabled = true
-                                javaScriptCanOpenWindowsAutomatically = true
+                                javaScriptCanOpenWindowsAutomatically = false
+                                setSupportMultipleWindows(false)
+                                allowFileAccess = false
+                                allowContentAccess = false
                                 loadsImagesAutomatically = true
                                 useWideViewPort = true
                                 loadWithOverviewMode = true
-                                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                                 cacheMode = WebSettings.LOAD_DEFAULT
                             }
 
@@ -501,6 +510,8 @@ fun AuthWebViewScreen(
                                     ) {
                                         mainHandler.post {
                                             if (verificationCompleted) return@post
+                                            // Köprü yalnızca Ekşi Sözlük sayfasındayken kabul edilir.
+                                            if (!isTrustedAuthPage(webViewRef?.url)) return@post
 
                                             if (forceComplete) {
                                                 completeWithDomAndUrl(
@@ -538,6 +549,8 @@ fun AuthWebViewScreen(
                                     ) {
                                         mainHandler.post {
                                             if (verificationCompleted) return@post
+                                            // Köprü yalnızca Ekşi Sözlük sayfasındayken kabul edilir.
+                                            if (!isTrustedAuthPage(webViewRef?.url)) return@post
                                             if (isChallengeRunning) {
                                                 statusBannerText =
                                                     "Cloudflare doğrulaması aktif: Lütfen sayfadaki kutucuğu işaretleyin ve Ekşi Sözlük sayfasının açılmasını bekleyin."
@@ -559,6 +572,27 @@ fun AuthWebViewScreen(
                             }
 
                             webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(
+                                    view: WebView?,
+                                    request: WebResourceRequest?
+                                ): Boolean {
+                                    val target = request?.url ?: return false
+                                    if (request.isForMainFrame != true) return false
+                                    if (isAllowedAuthNavigation(target)) return false
+                                    // Ekşi Sözlük veya doğrulama dışındaki bağlantılar uygulama içinde açılmaz.
+                                    if (target.scheme.equals("https", ignoreCase = true) ||
+                                        target.scheme.equals("http", ignoreCase = true)
+                                    ) {
+                                        try {
+                                            context.startActivity(
+                                                Intent(Intent.ACTION_VIEW, target).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            )
+                                        } catch (_: Throwable) {
+                                        }
+                                    }
+                                    return true
+                                }
+
                                 override fun onPageStarted(
                                     view: WebView?,
                                     url: String?,
@@ -663,4 +697,23 @@ fun AuthWebViewScreen(
             }
         }
     }
+}
+
+/** Giriş/doğrulama WebView'ının JS köprüsünü kabul ettiği sayfalar: yalnızca Ekşi Sözlük. */
+private fun isTrustedAuthPage(url: String?): Boolean {
+    if (url.isNullOrBlank()) return false
+    val uri = try {
+        Uri.parse(url)
+    } catch (_: Throwable) {
+        return false
+    }
+    return uri.scheme.equals("https", ignoreCase = true) && WebViewFetchBridge.isTrustedEksiHost(uri.host)
+}
+
+/** Giriş WebView'ında içeride açılmasına izin verilen adresler: Ekşi Sözlük ve Cloudflare doğrulaması. */
+private fun isAllowedAuthNavigation(uri: Uri): Boolean {
+    if (!uri.scheme.equals("https", ignoreCase = true)) return false
+    val host = uri.host?.lowercase() ?: return false
+    if (WebViewFetchBridge.isTrustedEksiHost(host)) return true
+    return host == "challenges.cloudflare.com"
 }

@@ -170,6 +170,7 @@ class EksinViewModel @Inject constructor(
     val gundemTopics: StateFlow<List<TopicItem>> = repository.gundemTopics
     val bugunTopics: StateFlow<List<TopicItem>> = repository.bugunTopics
     val isBugunLoading: StateFlow<Boolean> = repository.isBugunLoading
+    val isBugunApproximate: StateFlow<Boolean> = repository.isBugunApproximate
     private var bugunPrefetchJob: Job? = null
     private val initialBugunPrefetchScheduled = AtomicBoolean(false)
 
@@ -362,7 +363,7 @@ class EksinViewModel @Inject constructor(
         topicTitle: String,
         contentHtml: String,
         contentText: String
-    ): Long = draftDao.upsertDraft(
+    ): Long = draftDao.saveDraftForTopic(
         DraftEntity(
             topicId = topicId,
             topicTitle = topicTitle,
