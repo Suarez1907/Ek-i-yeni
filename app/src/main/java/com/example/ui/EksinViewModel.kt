@@ -632,7 +632,7 @@ class EksinViewModel @Inject constructor(
                         enrichItemsWithFavoriteCountsInBackground(
                             initialItems = list,
                             subtitle = subtitle,
-                            sortDescendingAfterUpdate = true
+                            sortDescendingAfterUpdate = false
                         )
                     },
                     onFailure = { err ->
