@@ -1,0 +1,4 @@
+# Ekşi+ açılış ve liste kaydırma yollarında kullanılan uygulama kodu.
+# ProfileInstaller bu kuralları kurulumdan sonra önceden derler.
+HSPLcom/example/**->**(**)**
+Lcom/example/**;

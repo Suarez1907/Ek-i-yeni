@@ -16,6 +16,7 @@ ksp = "2.3.6"
 hilt = "2.59.1"
 jsoup = "1.18.1"
 paging = "3.3.2"
+profileinstaller = "1.4.1"
 robolectric = "4.16.1"
 androidxTestCore = "1.6.1"
 
@@ -47,6 +48,7 @@ androidx-room-compiler = { group = "androidx.room", name = "room-compiler", vers
 hilt-android = { group = "com.google.dagger", name = "hilt-android", version.ref = "hilt" }
 hilt-compiler = { group = "com.google.dagger", name = "hilt-android-compiler", version.ref = "hilt" }
 jsoup = { group = "org.jsoup", name = "jsoup", version.ref = "jsoup" }
+androidx-profileinstaller = { group = "androidx.profileinstaller", name = "profileinstaller", version.ref = "profileinstaller" }
 androidx-paging-runtime = { group = "androidx.paging", name = "paging-runtime-ktx", version.ref = "paging" }
 androidx-paging-compose = { group = "androidx.paging", name = "paging-compose", version.ref = "paging" }
 robolectric = { group = "org.robolectric", name = "robolectric", version.ref = "robolectric" }

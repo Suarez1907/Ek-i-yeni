@@ -64,7 +64,9 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -304,10 +306,12 @@ class EksinViewModel @Inject constructor(
     val geminiStreamState: StateFlow<GeminiStreamState> = _geminiStreamState.asStateFlow()
     private var activeGeminiJob: Job? = null
 
-    private val _geminiApiKey = MutableStateFlow(geminiHelper.getUserSavedApiKey())
+    // Anahtar Android Keystore ile çözülür; bu işlem ana iş parçacığını bekletmesin diye
+    // init içinde arka planda yapılır.
+    private val _geminiApiKey = MutableStateFlow("")
     val geminiApiKey: StateFlow<String> = _geminiApiKey.asStateFlow()
 
-    private val _isGeminiKeyConfigured = MutableStateFlow(geminiHelper.hasValidApiKey())
+    private val _isGeminiKeyConfigured = MutableStateFlow(false)
     val isGeminiKeyConfigured: StateFlow<Boolean> = _isGeminiKeyConfigured.asStateFlow()
 
     val geminiKeyDecryptionWarning: StateFlow<String?> = geminiHelper.keyDecryptionWarning
@@ -392,19 +396,45 @@ class EksinViewModel @Inject constructor(
             }
             .cachedIn(viewModelScope)
 
-    val bugunTopicsPagingFlow: Flow<PagingData<TopicItem>> =
-        combine(_bugunRefreshTrigger, _refreshTrigger) { b, r -> b + r }
-            .flatMapLatest {
-                repository.getBugunTopicsPager()
+    // Sekmeler yalnızca ilk kez açıldıklarında yüklenir. Uygulama açılışında tüm sekmelerin
+    // aynı anda ağ isteği yapması ilk ekranı yavaşlatıyordu.
+    private val _visibleTabs = MutableStateFlow(setOf(TAB_GUNDEM))
+
+    fun markTabVisible(tab: String) {
+        val current = _visibleTabs.value
+        if (tab in current) return
+        _visibleTabs.value = current + tab
+        if (tab == TAB_DEBE && _debeAndStatsUiState.value !is DebeAndStatsUiState.Success) {
+            loadDebeAndStats()
+        }
+    }
+
+    private fun <T : Any> gatedByTab(
+        tab: String,
+        source: () -> Flow<PagingData<T>>
+    ): Flow<PagingData<T>> =
+        _visibleTabs
+            .map { tab in it }
+            .distinctUntilChanged()
+            .flatMapLatest { visible ->
+                if (visible) source() else flowOf(PagingData.empty())
             }
-            .cachedIn(viewModelScope)
+
+    val bugunTopicsPagingFlow: Flow<PagingData<TopicItem>> =
+        gatedByTab(TAB_BUGUN) {
+            combine(_bugunRefreshTrigger, _refreshTrigger) { b, r -> b + r }
+                .flatMapLatest {
+                    repository.getBugunTopicsPager()
+                }
+        }.cachedIn(viewModelScope)
 
     val olaylarTopicsPagingFlow: Flow<PagingData<TopicItem>> =
-        combine(_olaylarRefreshTrigger, _refreshTrigger) { o, r -> o + r }
-            .flatMapLatest {
-                repository.getOlaylarTopicsPager()
-            }
-            .cachedIn(viewModelScope)
+        gatedByTab(TAB_OLAYLAR) {
+            combine(_olaylarRefreshTrigger, _refreshTrigger) { o, r -> o + r }
+                .flatMapLatest {
+                    repository.getOlaylarTopicsPager()
+                }
+        }.cachedIn(viewModelScope)
 
     val leftFramePagingFlow: Flow<PagingData<TopicItem>> =
         combine(_selectedSection, _refreshTrigger) { section, _ -> section }
@@ -417,18 +447,20 @@ class EksinViewModel @Inject constructor(
      * 1. KANALLAR Paging 3 Akışı (`https://eksisozluk.com/basliklar/kanal/{kanal_slug}?p={page}`).
      */
     val channelTopicsPagingFlow: Flow<PagingData<TopicItem>> =
-        combine(_selectedChannel, _refreshTrigger) { channel, _ -> channel }
-            .flatMapLatest { channel ->
-                repository.getChannelTopicsPager(channel)
-            }
-            .cachedIn(viewModelScope)
+        gatedByTab(TAB_KANALLAR) {
+            combine(_selectedChannel, _refreshTrigger) { channel, _ -> channel }
+                .flatMapLatest { channel ->
+                    repository.getChannelTopicsPager(channel)
+                }
+        }.cachedIn(viewModelScope)
 
     val searchTopicsPagingFlow: Flow<PagingData<TopicItem>> =
-        combine(_submittedSearchFilter, _refreshTrigger) { filter, _ -> filter }
-            .flatMapLatest { filter ->
-                repository.getSearchTopicsPager(filter)
-            }
-            .cachedIn(viewModelScope)
+        gatedByTab(TAB_ARAMA) {
+            combine(_submittedSearchFilter, _refreshTrigger) { filter, _ -> filter }
+                .flatMapLatest { filter ->
+                    repository.getSearchTopicsPager(filter)
+                }
+        }.cachedIn(viewModelScope)
 
     init {
         AppModule.registerViewModelCacheCleaner {
@@ -447,7 +479,13 @@ class EksinViewModel @Inject constructor(
                 _pendingCloudflareChallenge.value = event
             }
         }
-        loadDebeAndStats()
+        // DEBE artık açılışta değil, DEBE sekmesi ilk açıldığında yüklenir (markTabVisible).
+        viewModelScope.launch(Dispatchers.IO) {
+            val savedKey = geminiHelper.getUserSavedApiKey()
+            val configured = geminiHelper.hasValidApiKey()
+            _geminiApiKey.value = savedKey
+            _isGeminiKeyConfigured.value = configured
+        }
     }
 
     /**
@@ -1819,6 +1857,13 @@ class EksinViewModel @Inject constructor(
     }
 
     companion object {
+        const val TAB_GUNDEM = "gundem"
+        const val TAB_BUGUN = "bugun"
+        const val TAB_OLAYLAR = "olaylar"
+        const val TAB_KANALLAR = "kanallar"
+        const val TAB_DEBE = "debe"
+        const val TAB_ARAMA = "arama"
+
         private const val TAG = "EksinViewModel"
         private const val PREFS_READ_TOPIC_COUNTS = "eksin_read_topic_counts_prefs"
 

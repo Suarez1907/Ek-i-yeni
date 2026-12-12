@@ -26,6 +26,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -598,37 +599,23 @@ class WebViewFetchBridge @Inject constructor(
             return cachedHome
         }
 
+        // AŞAMA 1: Doğrudan OkHttp isteği. Önce aktif alan adı denenir; kısa bir süre içinde
+        // yanıt gelmezse yedek alan adları da paralel denenir ve ilk geçerli yanıt kullanılır.
+        // Eskiden alan adları sırayla deneniyordu ve her biri 16 saniyeye kadar bekletebiliyordu.
+        val directRace = raceDirectFetchAcrossDomains(rawUrl, candidateDomains, isAjax)
+        if (directRace.sawChallenge) {
+            lastSawCloudflareChallenge = true
+        }
+        directRace.winner?.let { winner ->
+            onDomainSucceeded(winner.domain, winner.result.finalUrl)
+            recordUrlContentSource(rawUrl, ContentSource.LIVE)
+            recordUrlContentSource(winner.url, ContentSource.LIVE)
+            putTtlCachedEntry(cacheKey, winner.result.html, ContentSource.LIVE)
+            return winner.result.html
+        }
+
         for (candidateDomain in candidateDomains) {
             val urlsToTryOnDomain = buildEndpointVariantsForDomain(rawUrl, candidateDomain)
-
-            // AŞAMA 1: Birebir WebView User-Agent ve CookieManager çerezleriyle hızlı doğrudan OkHttp isteği
-            for ((index, candidateUrl) in urlsToTryOnDomain.withIndex()) {
-                val effectiveAjax = if (candidateUrl.endsWith("/debe")) false else isAjax
-                val directResult = executeDirectHttpFetch(
-                    targetUrl = candidateUrl,
-                    baseDomain = candidateDomain,
-                    isAjax = effectiveAjax
-                )
-                if (directResult != null) {
-                    if (directResult.isCloudflareChallenge) {
-                        lastSawCloudflareChallenge = true
-                    }
-                    if (directResult.statusCode in 200..299 &&
-                        directResult.html.isNotBlank() &&
-                        !directResult.isCloudflareChallenge &&
-                        hasRelevantContentForUrl(candidateUrl, directResult.html)
-                    ) {
-                        onDomainSucceeded(candidateDomain, directResult.finalUrl)
-                        recordUrlContentSource(rawUrl, ContentSource.LIVE)
-                        recordUrlContentSource(candidateUrl, ContentSource.LIVE)
-                        putTtlCachedEntry(cacheKey, directResult.html, ContentSource.LIVE)
-                        return directResult.html
-                    }
-                    if (directResult.isCloudflareChallenge && index == 0) {
-                        break
-                    }
-                }
-            }
 
             // AŞAMA 2: Gerçek cihazda Chromium WebView üzerinden JS fetch() ve loadUrl()
             if (hardwareWebViewSupported) {
@@ -713,6 +700,72 @@ class WebViewFetchBridge @Inject constructor(
         }
 
         throw IOException("Ekşi Sözlük sunucusundan gerçek zamanlı yanıt alınamadı. İnternet bağlantınızı kontrol edip tekrar deneyin.")
+    }
+
+    private data class DirectRaceWinner(
+        val domain: String,
+        val url: String,
+        val result: FetchBridgeResult
+    )
+
+    private data class DirectRaceOutcome(
+        val winner: DirectRaceWinner?,
+        val sawChallenge: Boolean
+    )
+
+    // Yarışan doğrudan istekler bu ayrı kapsamda çalışır; kazanan bulununca diğerleri iptal edilir
+    // ve çağıran, engelleyici OkHttp çağrılarının bitmesini beklemez.
+    private val directRaceScope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() + Dispatchers.IO
+    )
+
+    private suspend fun raceDirectFetchAcrossDomains(
+        rawUrl: String,
+        domains: List<String>,
+        isAjax: Boolean
+    ): DirectRaceOutcome {
+        val sawChallenge = AtomicBoolean(false)
+        val winner = CompletableDeferred<DirectRaceWinner?>()
+        val jobs = domains.mapIndexed { order, domain ->
+            directRaceScope.launch {
+                if (order > 0) {
+                    // Aktif alan adı hızlı yanıt verirse yedeklere hiç istek gönderilmez.
+                    kotlinx.coroutines.delay(DIRECT_RACE_STAGGER_MS * order)
+                }
+                for ((index, candidateUrl) in buildEndpointVariantsForDomain(rawUrl, domain).withIndex()) {
+                    if (winner.isCompleted) return@launch
+                    val effectiveAjax = if (candidateUrl.endsWith("/debe")) false else isAjax
+                    val result = executeDirectHttpFetch(
+                        targetUrl = candidateUrl,
+                        baseDomain = domain,
+                        isAjax = effectiveAjax
+                    ) ?: continue
+                    if (result.isCloudflareChallenge) {
+                        sawChallenge.set(true)
+                    }
+                    if (result.statusCode in 200..299 &&
+                        result.html.isNotBlank() &&
+                        !result.isCloudflareChallenge &&
+                        hasRelevantContentForUrl(candidateUrl, result.html)
+                    ) {
+                        winner.complete(DirectRaceWinner(domain, candidateUrl, result))
+                        return@launch
+                    }
+                    if (result.isCloudflareChallenge && index == 0) {
+                        return@launch
+                    }
+                }
+            }
+        }
+        directRaceScope.launch {
+            jobs.forEach { it.join() }
+            winner.complete(null)
+        }
+        return try {
+            DirectRaceOutcome(winner.await(), sawChallenge.get())
+        } finally {
+            jobs.forEach { it.cancel() }
+        }
     }
 
     private fun onDomainSucceeded(candidateDomain: String, finalUrl: String) {
@@ -1840,6 +1893,7 @@ class WebViewFetchBridge @Inject constructor(
         private const val WEBVIEW_IDLE_TIMEOUT_MS = 5 * 60_000L
 
         private const val JS_FETCH_TIMEOUT_MS = 8_500L
+        private const val DIRECT_RACE_STAGGER_MS = 1_500L
         private const val FULL_PAGE_LOAD_TIMEOUT_MS = 10_000L
 
         private const val EMPTY_LEFT_FRAME_HTML = """

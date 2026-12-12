@@ -19,3 +19,17 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# --- Ekşi+ release kuralları ---
+# WebView JS köprüleri (@JavascriptInterface) isimleriyle çağrılır; küçültülmemeli.
+-keepattributes JavascriptInterface
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+
+# Hata raporlarında satır numaralarını koru.
+-keepattributes SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile
+
+# Jsoup isteğe bağlı olarak re2j'ye başvurur; uygulamada kullanılmaz.
+-dontwarn com.google.re2j.**
