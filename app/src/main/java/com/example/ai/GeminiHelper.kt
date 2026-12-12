@@ -140,9 +140,8 @@ private data class RestImageAttemptResult(
  *      zaman aşımı uygular; kullanıcı ekrandan çıktığında aktif `OkHttp` çağrısını anında iptal eder.
  * 3. **Otomatik Model Fallback Zinciri (404 / 429 / 503)**:
  *    1) `gemini-3.5-flash-lite`
- *    2) `gemini-flash-lite-latest`
- *    3) `gemini-2.5-flash-lite`
- *    4) `gemini-3.8-flash`
+ *    2) `gemini-3.1-flash-lite`
+ *    3) `gemini-3.8-flash`
  */
 @Singleton
 class GeminiHelper @Inject constructor(
@@ -668,17 +667,9 @@ class GeminiHelper @Inject constructor(
         val failureReason = restAttempt.failureReason
             ?: "Seçilen model ($endpointModel) görsel verisi (inlineData) döndürmedi."
 
-        val previewBitmap = renderOledNeonConceptBitmap(
-            promptText = promptText,
-            width = targetWidth.coerceIn(512, 2048),
-            height = targetHeight.coerceIn(512, 2048),
-            modelLabel = endpointModel
-        )
-
-        GeminiImageGenerationResult.LocalFallbackPreview(
-            bitmap = previewBitmap,
-            reason = failureReason,
-            modelLabel = endpointModel
+        // Yerel çizim artık AI sonucu yerine gösterilmez; gerçek hata kullanıcıya iletilir.
+        GeminiImageGenerationResult.Error(
+            reason = "Görsel üretilemedi: $failureReason"
         )
     }
 
@@ -701,6 +692,10 @@ class GeminiHelper @Inject constructor(
                             )
                         }
                     )
+                )
+                put(
+                    "generationConfig",
+                    JSONObject().put("responseModalities", JSONArray().put("TEXT").put("IMAGE"))
                 )
             }
             val request = Request.Builder()
@@ -979,14 +974,16 @@ class GeminiHelper @Inject constructor(
         private const val FIRST_CHUNK_TIMEOUT_MS = 20_000L
 
         const val MODEL_NAME = "gemini-3.5-flash-lite"
+        // Model adları Google AI geliştirici belgelerindeki model listesiyle (Kasım 2026) karşılaştırıldı.
+        // "gemini-flash-lite-latest" listede yok; "gemini-2.5-flash-lite" kısıtlı erişimde.
         val FALLBACK_MODELS = listOf(
             "gemini-3.5-flash-lite",
-            "gemini-flash-lite-latest",
-            "gemini-2.5-flash-lite",
+            "gemini-3.1-flash-lite",
             "gemini-3.8-flash"
         )
-        const val IMAGE_MODEL_DEFAULT = "gemini-3.5-flash-lite"
-        const val IMAGE_MODEL_PRO = "gemini-3.5-flash-lite"
+        // Görsel üretimi metin modeliyle yapılamaz; görsel modelleri kullanılır.
+        const val IMAGE_MODEL_DEFAULT = "gemini-3.1-flash-lite-image"
+        const val IMAGE_MODEL_PRO = "gemini-3-pro-image"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private const val MAX_ENTRIES_FOR_CONTEXT = 40
         private const val MAX_CHARS_PER_ENTRY = 1200

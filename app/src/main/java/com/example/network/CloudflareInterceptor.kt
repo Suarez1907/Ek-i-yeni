@@ -118,11 +118,6 @@ class CloudflareInterceptor @Inject constructor(
             return true
         }
 
-        val serverHeader = response.header("Server").orEmpty()
-        val cfRay = response.header("CF-Ray").orEmpty()
-        val hasCloudflareHeaders = serverHeader.contains("cloudflare", ignoreCase = true) ||
-            cfRay.isNotBlank()
-
         // Gövdenin ilk 8 KB'lık kısmına akışı bozmadan (peekBody) bak
         val bodyPreview = try {
             response.peekBody(8_192L).string()
@@ -134,7 +129,8 @@ class CloudflareInterceptor @Inject constructor(
             bodyPreview.contains(marker, ignoreCase = true)
         }
 
-        return hasChallengeMarkers || hasCloudflareHeaders
+        // Cloudflare başlıkları her yanıtta bulunur; tek başına doğrulama ekranı açtırmaz.
+        return hasChallengeMarkers
     }
 
     /**
@@ -161,8 +157,7 @@ class CloudflareInterceptor @Inject constructor(
             "Bir dakika lütfen...",
             "Attention Required! | Cloudflare",
             "challenge-platform",
-            "turnstile",
-            "Ray ID:"
+            "cf-turnstile"
         )
     }
 }

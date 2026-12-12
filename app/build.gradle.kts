@@ -22,37 +22,43 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    // Sürüm (release) imzası yalnızca CI gizli değişkenlerinden (GitHub Secrets) gelir.
+    // Anahtar repoya eklenmez. Değişkenler yoksa release APK imzasız üretilir ve
+    // release iş akışı yayın yapmadan durur. Böylece her sürüm aynı anahtarla imzalanır
+    // ve kullanıcılar uygulamayı kaldırmadan güncelleyebilir.
+    val releaseKeystorePath = System.getenv("RELEASE_KEYSTORE_FILE")?.takeIf { it.isNotBlank() }
+    val releaseStorePassword = System.getenv("RELEASE_STORE_PASSWORD")?.takeIf { it.isNotBlank() }
+    val releaseKeyAlias = System.getenv("RELEASE_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+    val releaseKeyPassword = System.getenv("RELEASE_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+    val hasReleaseSigning = releaseKeystorePath != null &&
+        file(releaseKeystorePath).exists() &&
+        releaseStorePassword != null &&
+        releaseKeyAlias != null &&
+        releaseKeyPassword != null
+
     signingConfigs {
-        create("release") {
-            // Do not remove or modify this signingConfig
-            storeFile = file("../debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
-        }
-        create("debugConfig") {
-            // Do not remove or modify this signingConfig
-            storeFile = file("../debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
         }
     }
 
     buildTypes {
         release {
-            // Do not remove or modify the signingConfig below
-            signingConfig = signingConfigs.getByName("release")
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
         }
-        debug {
-            // Do not remove or modify the signingConfig below
-            signingConfig = signingConfigs.getByName("debugConfig")
-        }
+        // debug: Android Gradle Plugin'in standart debug anahtarı kullanılır.
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11

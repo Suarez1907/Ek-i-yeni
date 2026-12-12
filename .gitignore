@@ -16,3 +16,6 @@
 local.properties
 .env
 debug.keystore
+release.keystore
+*.jks
+keystore.properties

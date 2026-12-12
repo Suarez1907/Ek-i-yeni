@@ -67,7 +67,7 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun parseDebeEntriesList_sortsByFavoriteCountDescending() {
+    fun parseDebeEntriesList_keepsOfficialDebeOrder() {
         val debeHtml = """
             <html>
             <body>
@@ -82,7 +82,8 @@ class ExampleUnitTest {
 
         val items = parser.parseDebeEntriesList(debeHtml)
 
-        assertEquals(listOf(57, 31, 12), items.map { it.favoriteCount })
+        assertEquals(listOf(12, 57, 31), items.map { it.favoriteCount })
+        assertEquals(listOf("101", "102", "103"), items.map { it.entryId })
         assertEquals(listOf(1, 2, 3), items.map { it.rank })
     }
 
@@ -301,5 +302,91 @@ class ExampleUnitTest {
             threadUrl = "https://eksisozluk.com/mesaj/42"
         )
         assertNotNull(detail)
+    }
+
+    private fun istanbulMillis(year: Int, month: Int, day: Int): Long {
+        return java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("Europe/Istanbul")).apply {
+            clear()
+            set(year, month - 1, day, 12, 0, 0)
+        }.timeInMillis
+    }
+
+    @Test
+    fun isRecentEntryDate_acceptsEntriesWithinLastYear_acrossYearBoundary() {
+        val now = istanbulMillis(2027, 1, 15)
+        assertTrue(parser.isRecentEntryDate("10.01.2027 09:12", nowMillis = now))
+        assertTrue(parser.isRecentEntryDate("20.12.2026 23:59 ~ 21.12.2026 00:10", nowMillis = now))
+        assertTrue(parser.isRecentEntryDate("15.01.2027", nowMillis = now))
+    }
+
+    @Test
+    fun isRecentEntryDate_rejectsOldFutureAndInvalidDates() {
+        val now = istanbulMillis(2027, 1, 15)
+        assertFalse(parser.isRecentEntryDate("14.01.2026 10:00", nowMillis = now))
+        assertFalse(parser.isRecentEntryDate("05.03.2019 10:00", nowMillis = now))
+        assertFalse(parser.isRecentEntryDate("20.02.2027 10:00", nowMillis = now))
+        assertFalse(parser.isRecentEntryDate("31.02.2027 10:00", nowMillis = now))
+        assertFalse(parser.isRecentEntryDate("", nowMillis = now))
+        assertFalse(parser.isRecentEntryDate("bugün", nowMillis = now))
+    }
+
+    @Test
+    fun matchesInTopicSearch_usesTurkishCaseRulesAndAllWords() {
+        assertTrue(parser.matchesInTopicSearch("gece_okuru", "İstanbul'da IŞIK yoktu", "istanbul ışık"))
+        assertTrue(parser.matchesInTopicSearch("Gece_Okuru", "metin", "gece_okuru"))
+        assertFalse(parser.matchesInTopicSearch("gece_okuru", "istanbul", "ankara"))
+    }
+
+    @Test
+    fun parseTopicPage_inTopicSearchWithoutMatchesReturnsNoEntries() {
+        val html = """
+            <html><body>
+                <h1 id="title" data-title="deneme" data-id="1"><a href="/deneme--1">deneme</a></h1>
+                <ul id="entry-item-list">
+                    <li data-id="11" data-author="yazar_bir" data-favorite-count="1">
+                        <div class="content">elma armut</div>
+                        <footer><div class="info">
+                            <a class="entry-date permalink" href="/entry/11">05.11.2026 21:15</a>
+                            <a class="entry-author" href="/biri/yazar_bir">yazar_bir</a>
+                        </div></footer>
+                    </li>
+                    <li data-id="12" data-author="yazar_iki" data-favorite-count="2">
+                        <div class="content">muz kiraz</div>
+                        <footer><div class="info">
+                            <a class="entry-date permalink" href="/entry/12">05.11.2026 21:16</a>
+                            <a class="entry-author" href="/biri/yazar_iki">yazar_iki</a>
+                        </div></footer>
+                    </li>
+                </ul>
+            </body></html>
+        """.trimIndent()
+
+        val page = parser.parseTopicPage(
+            html = html,
+            requestedUrl = "https://eksisozluk.com/deneme--1?a=search&keywords=karpuz",
+            fallbackPage = 1
+        )
+
+        assertTrue(page.entries.isEmpty())
+
+        val matchingPage = parser.parseTopicPage(
+            html = html,
+            requestedUrl = "https://eksisozluk.com/deneme--1?a=search&keywords=kiraz",
+            fallbackPage = 1
+        )
+        assertEquals(listOf("12"), matchingPage.entries.map { it.id })
+    }
+
+    @Test
+    fun trustedEksiHost_acceptsOnlyEksiDomains() {
+        assertTrue(com.example.network.WebViewFetchBridge.isTrustedEksiHost("eksisozluk.com"))
+        assertTrue(com.example.network.WebViewFetchBridge.isTrustedEksiHost("www.eksisozluk.com"))
+        assertTrue(com.example.network.WebViewFetchBridge.isTrustedEksiHost("eksisozluk1923.com"))
+        assertFalse(com.example.network.WebViewFetchBridge.isTrustedEksiHost("eksisozluk.com.example.net"))
+        assertFalse(com.example.network.WebViewFetchBridge.isTrustedEksiHost("sahte-eksisozluk.com"))
+        assertFalse(com.example.network.WebViewFetchBridge.isTrustedEksiHost(null))
+        assertTrue(com.example.network.WebViewFetchBridge.isTrustedEksiBaseUrl("https://eksisozluk111.com/"))
+        assertFalse(com.example.network.WebViewFetchBridge.isTrustedEksiBaseUrl("http://eksisozluk.com"))
+        assertFalse(com.example.network.WebViewFetchBridge.isTrustedEksiBaseUrl("https://eksisozluk.com@example.net"))
     }
 }

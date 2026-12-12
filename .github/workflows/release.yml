@@ -8,12 +8,11 @@ on:
     inputs:
       tag:
         description: "Release tag (e.g. v1.0.0)"
-        required: false
-        default: "v1.0.0"
+        required: true
       title:
         description: "Release title"
         required: false
-        default: "Ekşi+ v1.0.0"
+        default: ""
 
 permissions:
   contents: write
@@ -21,7 +20,7 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - name: Checkout Repository
@@ -43,34 +42,70 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Prepare Environment
+      # Sabit imza anahtarı GitHub Secrets'tan gelir. Eksikse yayın yapılmaz;
+      # rastgele bir anahtarla imzalanmış APK kullanıcıların güncellemesini bozar.
+      - name: Restore Release Keystore
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
+          missing=""
+          [ -z "$RELEASE_KEYSTORE_BASE64" ] && missing="$missing RELEASE_KEYSTORE_BASE64"
+          [ -z "$RELEASE_STORE_PASSWORD" ] && missing="$missing RELEASE_STORE_PASSWORD"
+          [ -z "$RELEASE_KEY_ALIAS" ] && missing="$missing RELEASE_KEY_ALIAS"
+          [ -z "$RELEASE_KEY_PASSWORD" ] && missing="$missing RELEASE_KEY_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error::Release signing secrets are missing:$missing"
+            exit 1
+          fi
+          KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
+          echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+          echo "RELEASE_KEYSTORE_FILE=$KEYSTORE_PATH" >> "$GITHUB_ENV"
           touch .env
-          keytool -genkey -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" || true
-          cp debug.keystore app/debug.keystore || true
 
       - name: Build Release and Debug APKs with Gradle
+        env:
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: gradle assembleRelease assembleDebug --no-daemon
+
+      - name: Verify Release Signature
+        run: |
+          RELEASE_APK=$(find app/build/outputs/apk/release -name "*.apk" ! -name "*unsigned*" | head -n 1)
+          if [ -z "$RELEASE_APK" ]; then
+            echo "::error::Signed release APK was not produced"
+            exit 1
+          fi
+          APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
+          "$APKSIGNER" verify --print-certs "$RELEASE_APK"
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_TITLE: ${{ github.event.inputs.title }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
-          if [ "${{ github.event_name }}" = "push" ]; then
-            TAG="${GITHUB_REF_NAME}"
-            TITLE="Ekşi+ ${GITHUB_REF_NAME}"
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$GITHUB_REF_NAME"
+            TITLE="Ekşi+ $GITHUB_REF_NAME"
           else
-            TAG="${{ github.event.inputs.tag }}"
-            TITLE="${{ github.event.inputs.title }}"
+            TAG="$INPUT_TAG"
+            TITLE="${INPUT_TITLE:-Ekşi+ $INPUT_TAG}"
+          fi
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+            echo "::error::Invalid tag: $TAG"
+            exit 1
           fi
 
-          RELEASE_APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          RELEASE_APK=$(find app/build/outputs/apk/release -name "*.apk" ! -name "*unsigned*" | head -n 1)
           DEBUG_APK=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
 
-          ASSETS=()
-          if [ -n "$RELEASE_APK" ]; then
-            ASSETS+=("$RELEASE_APK")
-          fi
+          ASSETS=("$RELEASE_APK")
           if [ -n "$DEBUG_APK" ]; then
             ASSETS+=("$DEBUG_APK")
           fi
@@ -79,7 +114,7 @@ jobs:
             gh release upload "$TAG" "${ASSETS[@]}" --clobber
           else
             gh release create "$TAG" "${ASSETS[@]}" \
-              --target "${{ github.sha }}" \
+              --target "$TARGET_SHA" \
               --title "$TITLE" \
               --generate-notes
           fi

@@ -65,7 +65,13 @@ data class FetchBridgeResult(
     val finalUrl: String,
     val html: String,
     val hasValidEksiDom: Boolean,
-    val isCloudflareChallenge: Boolean
+    val isCloudflareChallenge: Boolean,
+    /**
+     * POST isteği sunucuya ulaşmış olabilir ama yanıt alınamadı (ör. okuma zaman aşımı).
+     * Bu durumda isteği tekrar göndermek çift entry/mesaj oluşturabilir; çağıran taraf
+     * sonucu ayrıca doğrulamalıdır.
+     */
+    val deliveryUnknown: Boolean = false
 )
 
 private data class CachedHtmlEntry(
@@ -321,8 +327,8 @@ class WebViewFetchBridge @Inject constructor(
         activeBaseDomainInternal?.let { return it }
         val loaded = try {
             val saved = prefs.getString(KEY_ACTIVE_DOMAIN, null)?.trim()
-            if (!saved.isNullOrBlank() && saved.startsWith("https://")) {
-                saved
+            if (!saved.isNullOrBlank() && isTrustedEksiBaseUrl(saved)) {
+                saved.trimEnd('/')
             } else {
                 PRIMARY_DOMAIN
             }
@@ -347,7 +353,7 @@ class WebViewFetchBridge @Inject constructor(
 
     fun setActiveBaseDomain(domain: String) {
         val cleaned = domain.trim().trimEnd('/')
-        if (cleaned.startsWith("https://")) {
+        if (isTrustedEksiBaseUrl(cleaned)) {
             activeBaseDomainInternal = cleaned
             try {
                 prefs.edit().putString(KEY_ACTIVE_DOMAIN, cleaned).apply()
@@ -369,7 +375,7 @@ class WebViewFetchBridge @Inject constructor(
         } catch (_: Throwable) {
             null
         }
-        if (!host.isNullOrBlank() && host.contains("eksisozluk", ignoreCase = true)) {
+        if (!host.isNullOrBlank() && isTrustedEksiHost(host)) {
             setActiveBaseDomain("https://$host")
         }
 
@@ -514,6 +520,15 @@ class WebViewFetchBridge @Inject constructor(
             return directResult
         }
 
+        if (directResult != null && directResult.deliveryUnknown) {
+            // İstek sunucuya ulaşmış olabilir: WebView ile yeniden göndermek çift gönderim yapar.
+            invalidateTtlCacheForUrl(rawUrl)
+            invalidateTtlCacheForUrl(refererUrl)
+            return directResult
+        }
+
+        // Yalnızca istek sunucuya hiç ulaşmadıysa (bağlantı kurulamadı) ya da Cloudflare
+        // doğrulaması isteği reddettiyse WebView ile tekrar denenir.
         val needsWebViewFallback = directResult == null ||
             directResult.isCloudflareChallenge ||
             directResult.statusCode == 403 ||
@@ -679,7 +694,7 @@ class WebViewFetchBridge @Inject constructor(
         // gerçek Ekşi Sözlük HTML sayfalarını (`2id_` raw identity mirror) çek.
         val liveMirrorHtml = executeLiveMirrorArchiveFetch(rawUrl)
         if (!liveMirrorHtml.isNullOrBlank()) {
-            domVerifiedState.set(true)
+            // Arşiv kopyası canlı sitenin doğrulandığı anlamına gelmez.
             recordUrlContentSource(rawUrl, ContentSource.WAYBACK_ARCHIVE)
             putTtlCachedEntry(cacheKey, liveMirrorHtml, ContentSource.WAYBACK_ARCHIVE)
             return liveMirrorHtml
@@ -802,8 +817,38 @@ class WebViewFetchBridge @Inject constructor(
             }
         } catch (e: Throwable) {
             if (e is CancellationException) throw e
-            Log.d(TAG, "executeDirectHttpFormPost tamamlanamadı")
-            null
+            if (isConnectionNeverEstablished(e)) {
+                Log.d(TAG, "executeDirectHttpFormPost: bağlantı kurulamadı")
+                null
+            } else {
+                Log.d(TAG, "executeDirectHttpFormPost: yanıt alınamadı, gönderim durumu bilinmiyor")
+                FetchBridgeResult(
+                    statusCode = 0,
+                    finalUrl = targetUrl,
+                    html = "",
+                    hasValidEksiDom = false,
+                    isCloudflareChallenge = false,
+                    deliveryUnknown = true
+                )
+            }
+        }
+    }
+
+    /**
+     * İsteğin sunucuya hiç gönderilmediğinden emin olunabilen hatalar: DNS, bağlantı reddi,
+     * bağlantı kurulurken zaman aşımı, TLS el sıkışması hatası.
+     */
+    private fun isConnectionNeverEstablished(error: Throwable): Boolean {
+        return when (error) {
+            is java.net.UnknownHostException,
+            is java.net.ConnectException,
+            is java.net.NoRouteToHostException,
+            is javax.net.ssl.SSLHandshakeException -> true
+            is java.net.SocketTimeoutException -> {
+                val message = error.message.orEmpty().lowercase()
+                message.contains("connect") && !message.contains("read")
+            }
+            else -> false
         }
     }
 
@@ -1135,11 +1180,14 @@ class WebViewFetchBridge @Inject constructor(
                 domStorageEnabled = true
                 databaseEnabled = true
                 javaScriptCanOpenWindowsAutomatically = false
+                setSupportMultipleWindows(false)
+                allowFileAccess = false
+                allowContentAccess = false
                 loadsImagesAutomatically = false
                 blockNetworkImage = true
                 useWideViewPort = true
                 loadWithOverviewMode = true
-                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                 cacheMode = WebSettings.LOAD_DEFAULT
             }
 
@@ -1160,8 +1208,19 @@ class WebViewFetchBridge @Inject constructor(
             addJavascriptInterface(JsBridgeCallback(), JS_INTERFACE_NAME)
 
             webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    if (request?.isForMainFrame != true) return false
+                    val target = request.url
+                    // Arka plan WebView'ı yalnızca Ekşi Sözlük sayfalarına gidebilir.
+                    return !(target.scheme.equals("https", ignoreCase = true) && isTrustedEksiHost(target.host))
+                }
+
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
+                    backgroundPageIsTrusted = isUrlOnTrustedEksiHost(url)
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
@@ -1255,6 +1314,21 @@ class WebViewFetchBridge @Inject constructor(
         webView.evaluateJavascript(jsExtract, null)
     }
 
+    // Arka plan WebView'ında şu an açık sayfanın Ekşi Sözlük olup olmadığı. JS köprüsü
+    // yalnızca güvenilir sayfadan gelen çağrıları işler.
+    @Volatile
+    private var backgroundPageIsTrusted: Boolean = false
+
+    private fun isUrlOnTrustedEksiHost(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        return try {
+            val uri = Uri.parse(url)
+            uri.scheme.equals("https", ignoreCase = true) && isTrustedEksiHost(uri.host)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     inner class JsBridgeCallback {
 
         @JavascriptInterface
@@ -1264,6 +1338,7 @@ class WebViewFetchBridge @Inject constructor(
             finalUrl: String,
             bodyHtml: String
         ) {
+            if (!backgroundPageIsTrusted) return
             val deferred = pendingFetchRequests.remove(requestId) ?: return
             val hasValidDom = hasEksiDomElements(bodyHtml)
             val isChallenge = isCloudflareChallengeHtml(bodyHtml, statusCode, hasValidDom)
@@ -1283,6 +1358,7 @@ class WebViewFetchBridge @Inject constructor(
             requestId: String,
             errorMessage: String
         ) {
+            if (!backgroundPageIsTrusted) return
             val deferred = pendingFetchRequests.remove(requestId) ?: return
             deferred.complete(
                 FetchBridgeResult(
@@ -1304,6 +1380,7 @@ class WebViewFetchBridge @Inject constructor(
             isChallenge: Boolean,
             attempt: Int
         ) {
+            if (!backgroundPageIsTrusted) return
             if (requestId != pendingPageLoadRequestId) return
             val deferred = pendingPageLoadDeferred ?: return
 
@@ -1384,14 +1461,16 @@ class WebViewFetchBridge @Inject constructor(
         hasValidDom: Boolean
     ): Boolean {
         if (hasValidDom && statusCode in 200..299) return false
-        if (statusCode == 403 || statusCode == 503) return true
+        // Yalnızca 403/503 durum kodu doğrulama ekranı açmak için yeterli değildir
+        // (sunucu hatası, bakım, engelleme de bu kodları döndürür). Cloudflare'in
+        // doğrulama sayfasına özgü işaretler aranır.
         val lower = html.lowercase()
         return lower.contains("just a moment...") ||
             lower.contains("bir dakika lütfen") ||
-            lower.contains("lütfen bekleyiniz") ||
             lower.contains("cf-browser-verification") ||
             lower.contains("challenge-platform") ||
             lower.contains("__cf_chl_") ||
+            lower.contains("cf_chl_opt") ||
             lower.contains("attention required! | cloudflare")
     }
 
@@ -1445,7 +1524,7 @@ class WebViewFetchBridge @Inject constructor(
         return try {
             val uri = Uri.parse(url)
             val host = uri.host ?: return null
-            if (host.contains("eksisozluk", ignoreCase = true)) {
+            if (uri.scheme.equals("https", ignoreCase = true) && isTrustedEksiHost(host)) {
                 "https://$host"
             } else {
                 null
@@ -1537,20 +1616,28 @@ class WebViewFetchBridge @Inject constructor(
                     }
                 }
 
-                val gundemHtml = cachedRealGundemHtml?.takeIf { hasTopicListElements(it) }
-                    ?: fetchRawWaybackHtml("https://eksisozluk.com/basliklar/gundem")
-                        ?.takeIf { hasTopicListElements(it) }
-                    ?: fetchRawWaybackHtml("https://eksisozluk.com/")
-                        ?.takeIf { hasTopicListElements(it) }
-
-                if (!gundemHtml.isNullOrBlank()) {
-                    cachedRealGundemHtml = gundemHtml
-                    if (path.contains("/olay")) {
-                        return@withContext gundemHtml.replace("?a=popular", "?a=tracked")
+                // Yalnızca istenen listenin kendi arşiv kopyası kullanılır. Bugün veya olaylar
+                // için gündem listesini göstermek kullanıcıya yanlış bilgi veriyordu.
+                if (path.contains("/basliklar/gundem")) {
+                    val gundemHtml = cachedRealGundemHtml?.takeIf { hasTopicListElements(it) }
+                        ?: fetchRawWaybackHtml("https://eksisozluk.com/basliklar/gundem")
+                            ?.takeIf { hasTopicListElements(it) }
+                    if (!gundemHtml.isNullOrBlank()) {
+                        cachedRealGundemHtml = gundemHtml
+                        recordUrlContentSource(canonicalTarget, ContentSource.WAYBACK_ARCHIVE)
+                        return@withContext gundemHtml
                     }
-                    return@withContext gundemHtml
+                    return@withContext null
                 }
-                return@withContext null
+                if (path.contains("debe")) {
+                    return@withContext null
+                }
+                val ownArchiveUrl = "https://eksisozluk.com${uri.path.orEmpty()}"
+                val ownHtml = fetchRawWaybackHtml(ownArchiveUrl)?.takeIf { hasTopicListElements(it) }
+                if (!ownHtml.isNullOrBlank()) {
+                    recordUrlContentSource(canonicalTarget, ContentSource.WAYBACK_ARCHIVE)
+                }
+                return@withContext ownHtml
             }
 
             // 2. Arama sonuçları (/basliklar/ara?SearchForm.Keywords=...&p=N)
@@ -1581,12 +1668,7 @@ class WebViewFetchBridge @Inject constructor(
                         return@withContext html
                     }
                 }
-                val fallbackHome = cachedRealGundemHtml
-                    ?: fetchRawWaybackHtml("https://eksisozluk.com/")
-                if (!fallbackHome.isNullOrBlank() && hasEntryListElements(fallbackHome)) {
-                    cachedRealGundemHtml = fallbackHome
-                    return@withContext fallbackHome
-                }
+                // Eşleşen arşiv başlığı yoksa başka bir sayfa gösterilmez.
                 return@withContext null
             }
 
@@ -1611,12 +1693,7 @@ class WebViewFetchBridge @Inject constructor(
                 return@withContext topicHtml
             }
 
-            val fallbackHome = cachedRealGundemHtml
-                ?: fetchRawWaybackHtml("https://eksisozluk.com/")
-            if (!fallbackHome.isNullOrBlank() && hasEntryListElements(fallbackHome)) {
-                cachedRealGundemHtml = fallbackHome
-                return@withContext fallbackHome
-            }
+            // Başlığın arşiv kopyası yoksa ana sayfa başlık yerine gösterilmez.
             null
         } catch (e: Throwable) {
             if (e is CancellationException) throw e
@@ -1672,10 +1749,14 @@ class WebViewFetchBridge @Inject constructor(
             val doc = Jsoup.parse(gundem, PRIMARY_DOMAIN)
             val links = doc.select("ul.topic-list li a[href]")
             val normalizedQuery = query.trim().lowercase()
+            if (normalizedQuery.isBlank()) return null
             val exactOrPartial = links.firstOrNull { a ->
                 val text = a.ownText().ifBlank { a.text() }.trim().lowercase()
-                text == normalizedQuery || text.contains(normalizedQuery) || normalizedQuery.contains(text)
-            } ?: links.firstOrNull()
+                text == normalizedQuery
+            } ?: links.firstOrNull { a ->
+                val text = a.ownText().ifBlank { a.text() }.trim().lowercase()
+                text.contains(normalizedQuery)
+            }
             exactOrPartial?.attr("href")
         } catch (_: Throwable) {
             null
@@ -1696,9 +1777,10 @@ class WebViewFetchBridge @Inject constructor(
             val matched = if (cleanQuery.isBlank()) {
                 allLis
             } else {
+                // Eşleşme yoksa sonuç listesi boş kalır; ilgisiz başlıklar gösterilmez.
                 allLis.filter { li ->
                     li.text().lowercase().contains(cleanQuery)
-                }.ifEmpty { allLis.take(15) }
+                }
             }
 
             val itemsHtml = matched.joinToString("\n") { it.outerHtml() }
@@ -1727,6 +1809,24 @@ class WebViewFetchBridge @Inject constructor(
 
         const val JS_INTERFACE_NAME = "EksinFetchBridge"
         const val PRIMARY_DOMAIN = "https://eksisozluk.com"
+
+        // Yalnızca Ekşi Sözlük'ün kendi alan adları (eksisozluk.com ve numaralı yedekleri) kabul edilir.
+        // "eksisozluk" kelimesini içeren herhangi bir alan adı (ör. eksisozluk.com.saldirgan.net) reddedilir.
+        private val TRUSTED_EKSI_HOST_REGEX = Regex("^(www\\.)?eksisozluk\\d*\\.com$", RegexOption.IGNORE_CASE)
+
+        fun isTrustedEksiHost(host: String?): Boolean {
+            if (host.isNullOrBlank()) return false
+            return TRUSTED_EKSI_HOST_REGEX.matches(host.trim().trimEnd('.'))
+        }
+
+        fun isTrustedEksiBaseUrl(url: String?): Boolean {
+            if (url.isNullOrBlank()) return false
+            val trimmed = url.trim().trimEnd('/')
+            if (!trimmed.startsWith("https://", ignoreCase = true)) return false
+            val hostPart = trimmed.substring("https://".length)
+            if (hostPart.contains('/') || hostPart.contains('@') || hostPart.contains(':') || hostPart.contains('?')) return false
+            return isTrustedEksiHost(hostPart)
+        }
 
         val ALTERNATIVE_DOMAINS = listOf(
             "https://eksisozluk.com",
