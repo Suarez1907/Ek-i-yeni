@@ -175,6 +175,26 @@ class WebViewFetchBridge @Inject constructor(
     private val domVerifiedState = AtomicBoolean(false)
     private val domVerifiedInitialized = AtomicBoolean(false)
 
+    // Hangi domain'in bu oturumda gerçekten doğrulandığı. domVerifiedState tek başına
+    // yetmez: doğrulama bir yedek domain üzerinden de gerçekleşmiş olabilir; bu durumda
+    // candidateDomains.first() ölü bir domain olabilir. Yalnızca bu alan doluyken ve
+    // aday listesindeyken yedekler atlanır.
+    @Volatile
+    private var verifiedDomain: String? = null
+
+    private fun markDomVerified(domain: String?) {
+        val cleaned = domain?.trim()?.trimEnd('/')
+        if (!cleaned.isNullOrBlank() && isTrustedEksiBaseUrl(cleaned)) {
+            verifiedDomain = cleaned
+        }
+        domVerifiedState.set(true)
+    }
+
+    private fun clearDomVerified() {
+        verifiedDomain = null
+        domVerifiedState.set(false)
+    }
+
     @Volatile
     private var lastVerifiedHomeHtml: String? = null
 
@@ -371,7 +391,7 @@ class WebViewFetchBridge @Inject constructor(
         val domain = getActiveBaseDomain()
         if (domVerifiedInitialized.compareAndSet(false, true)) {
             if (cookieJar.hasCfClearance(domain)) {
-                domVerifiedState.set(true)
+                markDomVerified(domain)
             }
         }
         return domVerifiedState.get() || cookieJar.hasCfClearance(domain)
@@ -411,7 +431,7 @@ class WebViewFetchBridge @Inject constructor(
         cookieJar.syncFromWebViewCookieManager(currentDomain)
         cookieJar.syncFromWebViewCookieManager(verifiedUrl)
         cookieJar.flush()
-        domVerifiedState.set(true)
+        markDomVerified(getActiveBaseDomain())
         _lastContentSource.value = ContentSource.LIVE
 
         if (!extractedOuterHtml.isNullOrBlank() && hasTopicListElements(extractedOuterHtml)) {
@@ -620,7 +640,7 @@ class WebViewFetchBridge @Inject constructor(
             hasTopicListElements(cachedHome)
         ) {
             lastVerifiedHomeHtml = null
-            domVerifiedState.set(true)
+            markDomVerified(getActiveBaseDomain())
             recordUrlContentSource(rawUrl, ContentSource.LIVE)
             putTtlCachedEntry(cacheKey, cachedHome, ContentSource.LIVE)
             return cachedHome
@@ -631,11 +651,12 @@ class WebViewFetchBridge @Inject constructor(
         // Eskiden alan adları sırayla deneniyordu ve her biri 16 saniyeye kadar bekletebiliyordu.
         // Sticky transport: OkHttp yakın zamanda Cloudflare challenge yediyse
         // doğrudan HTTP yarışını atla, doğrudan WebView JS fetch() kanalına git.
-        val directRace = if (isPreferJsFetchActive()) {
-            DirectRaceOutcome(winner = null, sawChallenge = false)
-        } else {
-            raceDirectFetchAcrossDomains(rawUrl, candidateDomains, isAjax)
-        }
+        val directRace =
+            if (hardwareWebViewSupported && isPreferJsFetchActive()) {
+                DirectRaceOutcome(winner = null, sawChallenge = false)
+            } else {
+                raceDirectFetchAcrossDomains(rawUrl, candidateDomains, isAjax)
+            }
         if (directRace.sawChallenge) {
             lastSawCloudflareChallenge = true
             markPreferJsFetch()
@@ -648,7 +669,30 @@ class WebViewFetchBridge @Inject constructor(
             return winner.result.html
         }
 
-        for (candidateDomain in candidateDomains) {
+        // Bu oturumda gerçekten doğrulanmış domain biliniyorsa önce yalnızca onu dene;
+        // ölü yedek domain'lerdeki 10'ar saniyelik WebView döngülerine hemen girme.
+        // Doğrulama bir yedek domain üzerinden gerçekleştiyse first() yerine o domain
+        // kullanılır; doğrulanmış domain aday listesinde değilse tüm adaylar denenir.
+        // Ancak doğrulanmış domain bu istekte challenge olmadan başarısız olursa
+        // (timeout/DNS/ağ hatası) aynı istekte kalan adaylara düşülür ve doğrulanmış
+        // durumu temizlenir; böylece sonraki istekler kalıcı olarak tek ölü domain'e
+        // kilitlenmez.
+        val verified = verifiedDomain?.trim()?.trimEnd('/')
+        val restrictedToVerified =
+            domVerifiedState.get() && !verified.isNullOrBlank() && candidateDomains.contains(verified)
+        val domainsForWebView =
+            if (restrictedToVerified) {
+                listOf(verified)
+            } else {
+                candidateDomains
+            }
+        var triedVerifiedDomainOnly = restrictedToVerified
+        // Doğrulanmış domain'e ağ üzerinden ulaşılıp ulaşılamadığını izle: HTTP yanıtı
+        // gelmiş ama içerik boş/uyumsuzsa domain ayaktadır; sorun ölü domain değil,
+        // o ucun boş/uyumsuz içerik dönmesidir. Bu durumda yedek domain döngüsüne
+        // girilmez ve doğrulanmış durum temizlenmez.
+        var verifiedDomainResponded = false
+        for (candidateDomain in domainsForWebView) {
             val urlsToTryOnDomain = buildEndpointVariantsForDomain(rawUrl, candidateDomain)
 
             // AŞAMA 2: Gerçek cihazda Chromium WebView üzerinden JS fetch() ve loadUrl()
@@ -665,6 +709,9 @@ class WebViewFetchBridge @Inject constructor(
                         )
                         scheduleIdleWebViewHibernation()
                         if (jsFetchResult != null) {
+                            if (triedVerifiedDomainOnly && jsFetchResult.statusCode > 0) {
+                                verifiedDomainResponded = true
+                            }
                             if (jsFetchResult.isCloudflareChallenge) {
                                 lastSawCloudflareChallenge = true
                             }
@@ -693,6 +740,11 @@ class WebViewFetchBridge @Inject constructor(
                     )
                     scheduleIdleWebViewHibernation()
                     if (fullPageResult != null) {
+                        if (triedVerifiedDomainOnly &&
+                            (fullPageResult.statusCode > 0 || fullPageResult.html.isNotBlank())
+                        ) {
+                            verifiedDomainResponded = true
+                        }
                         if (fullPageResult.isCloudflareChallenge) {
                             lastSawCloudflareChallenge = true
                         }
@@ -711,6 +763,80 @@ class WebViewFetchBridge @Inject constructor(
             }
         }
 
+        // Doğrulanmış domain challenge olmadan başarısız olduysa (timeout/DNS/ağ hatası)
+        // durumu temizle ve aynı istekte kalan aday domain'leri de dene. Challenge
+        // görüldüyse aşağıdaki mevcut yol (clearDomVerified + challenge olayı) korunur;
+        // yedekler de aynı challenge'ı vereceği için burada tekrar denenmez.
+        if (triedVerifiedDomainOnly && !lastSawCloudflareChallenge && !verifiedDomainResponded) {
+            clearDomVerified()
+            val remainingDomains = candidateDomains.filter { it != verified }
+            for (candidateDomain in remainingDomains) {
+                val urlsToTryOnDomain = buildEndpointVariantsForDomain(rawUrl, candidateDomain)
+
+                // AŞAMA 2 (yedek): Gerçek cihazda Chromium WebView üzerinden JS fetch()
+                if (hardwareWebViewSupported) {
+                    scheduleIdleWebViewHibernation()
+                    val originReady = ensureRealOriginLoaded(candidateDomain)
+                    if (originReady) {
+                        for (candidateUrl in urlsToTryOnDomain) {
+                            val effectiveAjax = if (candidateUrl.endsWith("/debe")) false else isAjax
+                            val jsFetchResult =
+                                executeJsFetch(
+                                    targetUrl = candidateUrl,
+                                    baseDomain = candidateDomain,
+                                    isAjax = effectiveAjax,
+                                )
+                            scheduleIdleWebViewHibernation()
+                            if (jsFetchResult != null) {
+                                if (jsFetchResult.isCloudflareChallenge) {
+                                    lastSawCloudflareChallenge = true
+                                }
+                                if (jsFetchResult.statusCode in 200..299 &&
+                                    jsFetchResult.html.isNotBlank() &&
+                                    !jsFetchResult.isCloudflareChallenge &&
+                                    hasRelevantContentForUrl(candidateUrl, jsFetchResult.html)
+                                ) {
+                                    onDomainSucceeded(candidateDomain, jsFetchResult.finalUrl)
+                                    recordUrlContentSource(rawUrl, ContentSource.LIVE)
+                                    recordUrlContentSource(candidateUrl, ContentSource.LIVE)
+                                    putTtlCachedEntry(cacheKey, jsFetchResult.html, ContentSource.LIVE)
+                                    return jsFetchResult.html
+                                }
+                            }
+                        }
+                    }
+
+                    // AŞAMA 3 (yedek): Görünmez WebView içinde tam sayfa yüklemesi
+                    for (candidateUrl in urlsToTryOnDomain) {
+                        val effectiveAjax = if (candidateUrl.endsWith("/debe")) false else isAjax
+                        val fullPageResult =
+                            loadUrlAndExtractOuterHtml(
+                                targetUrl = candidateUrl,
+                                baseDomain = candidateDomain,
+                                isAjax = effectiveAjax,
+                            )
+                        scheduleIdleWebViewHibernation()
+                        if (fullPageResult != null) {
+                            if (fullPageResult.isCloudflareChallenge) {
+                                lastSawCloudflareChallenge = true
+                            }
+                            if (fullPageResult.html.isNotBlank() &&
+                                !fullPageResult.isCloudflareChallenge &&
+                                hasRelevantContentForUrl(candidateUrl, fullPageResult.html)
+                            ) {
+                                onDomainSucceeded(candidateDomain, fullPageResult.finalUrl)
+                                recordUrlContentSource(rawUrl, ContentSource.LIVE)
+                                recordUrlContentSource(candidateUrl, ContentSource.LIVE)
+                                putTtlCachedEntry(cacheKey, fullPageResult.html, ContentSource.LIVE)
+                                return fullPageResult.html
+                            }
+                        }
+                    }
+                }
+            }
+            triedVerifiedDomainOnly = false
+        }
+
         // AŞAMA 4: Doğrudan erişim Cloudflare (403/503) veya emülatör kısıtlamasına takıldığında
         // gerçek Ekşi Sözlük HTML sayfalarını (`2id_` raw identity mirror) çek.
         val liveMirrorHtml = executeLiveMirrorArchiveFetch(rawUrl)
@@ -722,7 +848,7 @@ class WebViewFetchBridge @Inject constructor(
         }
 
         if (lastSawCloudflareChallenge) {
-            domVerifiedState.set(false)
+            clearDomVerified()
             cloudflareManager.emitChallenge(
                 CloudflareChallengeEvent(
                     targetUrl = getActiveBaseDomain(),
@@ -731,6 +857,13 @@ class WebViewFetchBridge @Inject constructor(
                 )
             )
             throw IOException("Cloudflare güvenlik doğrulaması gerekiyor. Lütfen 'Doğrula' butonuna dokunun.")
+        }
+
+        // Hiçbir aday yanıt vermediyse doğrulanmış durumu temizle; sonraki istekler
+        // ölü domain'e kilitlenmek yerine tüm adayları yeniden denesin. Doğrulanmış
+        // domain HTTP yanıtı vermişse (boş/uyumsuz içerik) ayaktadır; temizleme.
+        if (triedVerifiedDomainOnly && !verifiedDomainResponded) {
+            clearDomVerified()
         }
 
         throw IOException("Ekşi Sözlük sunucusundan gerçek zamanlı yanıt alınamadı. İnternet bağlantınızı kontrol edip tekrar deneyin.")
@@ -813,7 +946,7 @@ class WebViewFetchBridge @Inject constructor(
         val resolvedDomain = extractHttpsBaseDomain(finalUrl) ?: candidateDomain
         setActiveBaseDomain(resolvedDomain)
         cookieJar.syncFromWebViewCookieManager(resolvedDomain)
-        domVerifiedState.set(true)
+        markDomVerified(resolvedDomain)
     }
 
     /**

@@ -2,6 +2,12 @@
 
 Tüm önemli değişiklikler bu dosyada listelenir.
 
+## [1.4.2] - 2026-12-13
+### Düzeltilen
+- Autocomplete başlığına tıklanınca `q` sorgu parametresi korunuyor; ana sayfaya yönlendirme ve yanlış başlık açılması giderildi.
+- Giriş yapılmamışken Bugün sekmesi hafif mobil AJAX ucunu kullanıyor, boş yanıttaki çift deneme kaldırıldı; DEBE isteklerinde hafif AJAX ucu önceliklendirildi.
+- Doğrulanmış aktif domain varken ölü yedek domainlerdeki WebView bekleme döngüleri atlanıyor.
+
 ## [1.4.1] - 2026-12-13
 ### Düzeltilen
 - Anlık arama önerileri (autocomplete): WebViewFetchBridge.hasRelevantContentForUrl artık /autocomplete/query JSON yanıtlarını geçerli kabul ediyor; 3+ harfte takılı kalma sorunu giderildi.

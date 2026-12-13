@@ -290,32 +290,35 @@ class EksiRepository @Inject constructor(
         try {
             // Önce diğer sekmelerle aynı hızlı sol-frame yolunu kullan. Bu yol sonuç
             // döndürüyorsa kanal ve gündem yedeklerini hiç bekletme.
-            val bugunUrl = if (safePage == 1) {
-                "$baseDomain/basliklar/bugun"
-            } else {
-                "$baseDomain/basliklar/bugun?p=$safePage"
-            }
-            val bugunHtml = runCatching {
-                webViewFetchBridge.fetchHtml(rawUrl = bugunUrl, isAjax = true)
-            }.getOrDefault("")
-            var parsedBugun = withContext(Dispatchers.Default) {
-                eksiParser.parseLeftFrameTopics(bugunHtml, isTrackedSection = false)
-            }
-            if (parsedBugun.isEmpty()) {
-                val fullBugunHtml = runCatching {
-                    webViewFetchBridge.fetchHtml(rawUrl = bugunUrl, isAjax = false)
-                }.getOrDefault("")
-                parsedBugun = withContext(Dispatchers.Default) {
-                    eksiParser.parseLeftFrameTopics(fullBugunHtml, isTrackedSection = false)
+            // Giriş yoksa giriş gerektirmeyen hafif mobil parçayı (`/basliklar/m/bugun`)
+            // AJAX ile çek; giriş varsa mevcut `/basliklar/bugun` yolunu sürdür.
+            val bugunPath =
+                if (!isUserLoggedIn(baseDomain)) {
+                    if (safePage == 1) "/basliklar/m/bugun" else "/basliklar/m/bugun?p=$safePage"
+                } else if (safePage == 1) {
+                    "/basliklar/bugun"
+                } else {
+                    "/basliklar/bugun?p=$safePage"
                 }
-            }
+            val bugunUrl = "$baseDomain$bugunPath"
+            val bugunHtml =
+                runCatching {
+                    webViewFetchBridge.fetchHtml(rawUrl = bugunUrl, isAjax = true)
+                }.getOrDefault("")
+            val parsedBugun =
+                withContext(Dispatchers.Default) {
+                    eksiParser.parseLeftFrameTopics(bugunHtml, isTrackedSection = false)
+                }
+            // Boş AJAX yanıtında aynı URL'yi isAjax=false ile tekrar çağırma (çift bekleme);
+            // doğrudan aşağıdaki hızlı paralel fallback'e geç.
             val filteredBugun = filterAgainstInMemoryGundem(parsedBugun)
             if (filteredBugun.isNotEmpty()) {
                 cacheKnownTopics(filteredBugun)
-                bugunPageCache[safePage] = BugunPageCacheEntry(
-                    items = filteredBugun,
-                    isComplete = true
-                )
+                bugunPageCache[safePage] =
+                    BugunPageCacheEntry(
+                        items = filteredBugun,
+                        isComplete = true,
+                    )
                 if (safePage == 1) {
                     _bugunTopics.value = filteredBugun
                     _isBugunLoading.value = false
@@ -1010,12 +1013,10 @@ class EksiRepository @Inject constructor(
                 WebViewCookieJar.DEFAULT_BASE_URL
             }.trimEnd('/')
 
-            // Önce tam sayfa bir kez çekilir. Yalnızca boş dönerse AJAX ve /basliklar/debe denenir;
-            // böylece normal durumda tek bir ağ isteği yapılır.
+            // Önce hafif AJAX ucu (/basliklar/debe) denenir; boş dönerse tam sayfa (/debe) yedeği kullanılır.
             val candidates = listOf(
-                "$baseDomain/debe" to false,
-                "$baseDomain/debe" to true,
-                "$baseDomain/basliklar/debe" to true
+                "$baseDomain/basliklar/debe" to true,
+                "$baseDomain/debe" to false
             )
             for ((url, isAjax) in candidates) {
                 val html = runCatching {
