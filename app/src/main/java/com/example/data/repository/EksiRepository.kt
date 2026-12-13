@@ -76,7 +76,12 @@ class EksiRepository @Inject constructor(
     private val eksinDao: EksinDao
 ) {
 
-    private val repositoryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Arka plan işlerinde beklenmeyen bir hata uygulamayı çökertmesin; yalnızca kaydedilir.
+    private val repositoryScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + kotlinx.coroutines.CoroutineExceptionHandler { _, throwable ->
+            android.util.Log.e("EksiRepository", "Arka plan işi beklenmedik şekilde başarısız oldu", throwable)
+        }
+    )
 
     init {
         com.example.util.MemoryTrimRegistry.register("EksiRepository") { clearMemoryCaches() }

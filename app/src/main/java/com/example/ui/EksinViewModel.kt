@@ -238,6 +238,7 @@ class EksinViewModel @Inject constructor(
     val topicPageUiState: StateFlow<TopicPageUiState> = _topicPageUiState.asStateFlow()
 
     private val pageMemoryCache = ConcurrentHashMap<Int, TopicPageData>()
+    private var activeOpenTopicJob: Job? = null
     private var activePageLoadJob: Job? = null
     private var activePrefetchJob: Job? = null
     private val pageLoadSequenceGenerator = AtomicInteger(0)
@@ -926,7 +927,9 @@ class EksinViewModel @Inject constructor(
         _selectedTopic.value = topic
         loadedTopicSessionKey = "${topic.id}|${topic.url}"
 
-        viewModelScope.launch {
+        // Art arda hızlı açılışlarda önceki başlığın başlangıç sayfası hesabı yeni başlığı ezmesin.
+        activeOpenTopicJob?.cancel()
+        activeOpenTopicJob = viewModelScope.launch {
             val isDirectEntry = topic.url.contains("/entry/", ignoreCase = true) ||
                 topic.url.contains("a=debe", ignoreCase = true)
 
@@ -1267,6 +1270,16 @@ class EksinViewModel @Inject constructor(
     ) {
         val currentTopic = _selectedTopic.value ?: return
         val metadata = _activeTopicMetadata.value
+        // Kayıtlı sayfa yalnızca TÜMÜ modunda açılırken kullanılır. Bugün, Şükela, arama veya yazar
+        // filtresindeki sayfa numarası gerçek sayfayla eşleşmediği için okuma konumunu ezmemeli.
+        if (_topicFilterMode.value != TopicFilterMode.ALL ||
+            _authorFilterInTopic.value != null ||
+            metadata?.isSingleEntryView == true ||
+            currentTopic.url.contains("/entry/", ignoreCase = true) ||
+            entry.id.isBlank()
+        ) {
+            return
+        }
         val canonicalUrl = metadata?.cleanTopicUrl?.ifBlank { null } ?: currentTopic.cleanUrl
         val totalPages = _totalPages.value.coerceAtLeast(1)
         val activePage = _currentPage.value.coerceAtLeast(1)
@@ -1334,6 +1347,7 @@ class EksinViewModel @Inject constructor(
     }
 
     fun closeTopicDetail() {
+        activeOpenTopicJob?.cancel()
         activePageLoadJob?.cancel()
         activePrefetchJob?.cancel()
         pageMemoryCache.clear()
@@ -1853,7 +1867,9 @@ class EksinViewModel @Inject constructor(
                 when (
                     val imgResult = geminiHelper.generateImageFromPrompt(
                         promptText = cleanPrompt,
-                        modelId = chosenModel.modelId
+                        modelId = chosenModel.modelId,
+                        aspectRatio = chosenRatio.label,
+                        imageSize = chosenSize.label
                     )
                 ) {
                     is GeminiImageGenerationResult.Success -> {
