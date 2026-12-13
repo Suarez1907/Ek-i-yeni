@@ -689,6 +689,11 @@ class EksiParser @Inject constructor() {
         forceAllEntriesFallback: Boolean = false
     ): String {
         val normalized = normalizeUrl(baseOrRawUrl)
+        // Autocomplete URL'leri `https://eksisozluk.com/?q=kastamonu` biçimindedir;
+        // substringBefore('?') bu parametreyi silip ana sayfaya (rastgele başlıklara) yönlendiriyordu.
+        val existingQueryParam = runCatching {
+            Uri.parse(normalized).getQueryParameter("q")?.takeIf { it.isNotBlank() }
+        }.getOrNull()
         val cleanPathUrl = normalized.substringBefore('?')
         val safePage = page.coerceAtLeast(1)
 
@@ -723,7 +728,8 @@ class EksiParser @Inject constructor() {
             }
             TopicFilterMode.ALL,
             TopicFilterMode.LINKS_ONLY -> {
-                // "Tümü" veya "Tümünü Göster" seçildiğinde `a=` ve `day=` filtre parametreleri eklenmez
+                // "Tümü" veya "Tümünü Göster" seçildiğinde `a=` ve `day=` filtre parametreleri eklenmez.
+                // Autocomplete `?q=...` parametresi aşağıdaki ortak adımda korunur.
             }
             TopicFilterMode.SUKELA_ALL -> {
                 uriBuilder.appendQueryParameter("a", "nice")
@@ -737,6 +743,12 @@ class EksiParser @Inject constructor() {
                     uriBuilder.appendQueryParameter("keywords", searchKeywordInTopic.trim())
                 }
             }
+        }
+
+        // Autocomplete `?q=...` parametresini yalnızca bir kez geri ekle (substringBefore('?') sildi).
+        // Böylece `/?q=kastamonu` ana sayfaya değil, aranan başlığa gider.
+        if (!existingQueryParam.isNullOrBlank()) {
+            uriBuilder.appendQueryParameter("q", existingQueryParam)
         }
 
         if (safePage > 1) {
