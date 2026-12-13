@@ -691,9 +691,10 @@ class EksiParser @Inject constructor() {
         val normalized = normalizeUrl(baseOrRawUrl)
         // Autocomplete URL'leri `https://eksisozluk.com/?q=kastamonu` biçimindedir;
         // substringBefore('?') bu parametreyi silip ana sayfaya (rastgele başlıklara) yönlendiriyordu.
-        val existingQueryParam = runCatching {
-            Uri.parse(normalized).getQueryParameter("q")?.takeIf { it.isNotBlank() }
-        }.getOrNull()
+        val existingQueryParam =
+            runCatching {
+                Uri.parse(normalized).getQueryParameter("q")?.takeIf { it.isNotBlank() }
+            }.getOrNull()
         val cleanPathUrl = normalized.substringBefore('?')
         val safePage = page.coerceAtLeast(1)
 
@@ -714,15 +715,13 @@ class EksiParser @Inject constructor() {
         }
 
         val existingDayParam = extractDayParameter(normalized)
-        val existingQueryParam = runCatching {
-            Uri.parse(normalized).getQueryParameter("q")?.takeIf { it.isNotBlank() }
-        }.getOrNull()
         val uriBuilder = Uri.parse(cleanPathUrl).buildUpon()
 
-        // q parametresi varsa koru
-        if (existingQueryParam != null) {
+        // q parametresi yalnızca ALL modunda erken dönüşle korunur: filtre uygulanmadan
+        // doğrudan /?q=... hedefine gidilir. Diğer filtre modlarında q, aşağıdaki ortak
+        // adımda bir kez eklenir ve seçili filtre (a=popular vb.) yine uygulanır.
+        if (existingQueryParam != null && filterMode == TopicFilterMode.ALL) {
             uriBuilder.appendQueryParameter("q", existingQueryParam)
-            // q varken ALL modunda doğrudan /?q=... olarak kalması isteniyor
             if (safePage > 1) {
                 uriBuilder.appendQueryParameter("p", safePage.toString())
             }

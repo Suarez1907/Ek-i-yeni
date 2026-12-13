@@ -77,6 +77,37 @@ class EksiParserTest {
     }
 
     @Test
+    fun buildTopicPageUrl_queryParamWithTodayPopular_appliesFilterAndPreservesQuery() {
+        val result =
+            parser.buildTopicPageUrl(
+                baseOrRawUrl = "https://eksisozluk.com/?q=kastamonu",
+                page = 1,
+                filterMode = TopicFilterMode.TODAY_POPULAR,
+            )
+
+        val uri = Uri.parse(result)
+        assertEquals("kastamonu", uri.getQueryParameter("q"))
+        assertEquals("popular", uri.getQueryParameter("a"))
+        assertEquals(listOf("kastamonu"), uri.getQueryParameters("q"))
+    }
+
+    @Test
+    fun buildTopicPageUrl_queryParamWithSukelaAll_appliesFilterAndPreservesQuery() {
+        val result =
+            parser.buildTopicPageUrl(
+                baseOrRawUrl = "https://eksisozluk.com/?q=kastamonu",
+                page = 2,
+                filterMode = TopicFilterMode.SUKELA_ALL,
+            )
+
+        val uri = Uri.parse(result)
+        assertEquals("kastamonu", uri.getQueryParameter("q"))
+        assertEquals("nice", uri.getQueryParameter("a"))
+        assertEquals("2", uri.getQueryParameter("p"))
+        assertEquals(listOf("kastamonu"), uri.getQueryParameters("q"))
+    }
+
+    @Test
     fun buildTopicPageUrl_blankQueryParam_isNotPreserved() {
         val result = parser.buildTopicPageUrl(
             baseOrRawUrl = "https://eksisozluk.com/?q=",
