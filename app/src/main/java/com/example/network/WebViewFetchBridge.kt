@@ -687,6 +687,11 @@ class WebViewFetchBridge @Inject constructor(
                 candidateDomains
             }
         var triedVerifiedDomainOnly = restrictedToVerified
+        // Doğrulanmış domain'e ağ üzerinden ulaşılıp ulaşılamadığını izle: HTTP yanıtı
+        // gelmiş ama içerik boş/uyumsuzsa domain ayaktadır; sorun ölü domain değil,
+        // o ucun boş/uyumsuz içerik dönmesidir. Bu durumda yedek domain döngüsüne
+        // girilmez ve doğrulanmış durum temizlenmez.
+        var verifiedDomainResponded = false
         for (candidateDomain in domainsForWebView) {
             val urlsToTryOnDomain = buildEndpointVariantsForDomain(rawUrl, candidateDomain)
 
@@ -704,6 +709,9 @@ class WebViewFetchBridge @Inject constructor(
                         )
                         scheduleIdleWebViewHibernation()
                         if (jsFetchResult != null) {
+                            if (triedVerifiedDomainOnly && jsFetchResult.statusCode > 0) {
+                                verifiedDomainResponded = true
+                            }
                             if (jsFetchResult.isCloudflareChallenge) {
                                 lastSawCloudflareChallenge = true
                             }
@@ -732,6 +740,11 @@ class WebViewFetchBridge @Inject constructor(
                     )
                     scheduleIdleWebViewHibernation()
                     if (fullPageResult != null) {
+                        if (triedVerifiedDomainOnly &&
+                            (fullPageResult.statusCode > 0 || fullPageResult.html.isNotBlank())
+                        ) {
+                            verifiedDomainResponded = true
+                        }
                         if (fullPageResult.isCloudflareChallenge) {
                             lastSawCloudflareChallenge = true
                         }
@@ -754,7 +767,7 @@ class WebViewFetchBridge @Inject constructor(
         // durumu temizle ve aynı istekte kalan aday domain'leri de dene. Challenge
         // görüldüyse aşağıdaki mevcut yol (clearDomVerified + challenge olayı) korunur;
         // yedekler de aynı challenge'ı vereceği için burada tekrar denenmez.
-        if (triedVerifiedDomainOnly && !lastSawCloudflareChallenge) {
+        if (triedVerifiedDomainOnly && !lastSawCloudflareChallenge && !verifiedDomainResponded) {
             clearDomVerified()
             val remainingDomains = candidateDomains.filter { it != verified }
             for (candidateDomain in remainingDomains) {
@@ -847,8 +860,9 @@ class WebViewFetchBridge @Inject constructor(
         }
 
         // Hiçbir aday yanıt vermediyse doğrulanmış durumu temizle; sonraki istekler
-        // ölü domain'e kilitlenmek yerine tüm adayları yeniden denesin.
-        if (triedVerifiedDomainOnly) {
+        // ölü domain'e kilitlenmek yerine tüm adayları yeniden denesin. Doğrulanmış
+        // domain HTTP yanıtı vermişse (boş/uyumsuz içerik) ayaktadır; temizleme.
+        if (triedVerifiedDomainOnly && !verifiedDomainResponded) {
             clearDomVerified()
         }
 
