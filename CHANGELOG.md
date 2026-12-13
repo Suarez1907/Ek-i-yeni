@@ -2,6 +2,14 @@
 
 Tüm önemli değişiklikler bu dosyada listelenir.
 
+## [1.4.1] - 2026-12-13
+### Düzeltilen
+- Anlık arama önerileri (autocomplete): WebViewFetchBridge.hasRelevantContentForUrl artık /autocomplete/query JSON yanıtlarını geçerli kabul ediyor; 3+ harfte takılı kalma sorunu giderildi.
+- Arama önerisi alaka sırası: Uzak Ekşi Sözlük autocomplete sonuçları yerel eşleşmelerden önce gösteriliyor; yerel eşleşmeler Türkçe büyük/küçük harf kurallarıyla ve yalnızca başlık ya da kelime başı eşleşmeleriyle üretiliyor.
+- Aktif domain Cloudflare challenge döndürdüğünde yedek domain'ler beklenmeden yarış sonlandırılıyor; OkHttp challenge sonrasında 10 dakika boyunca WebView JS fetch kanalı tercih ediliyor.
+- `entryCount <= 0` başlıklarda çift istek önlendi ve 90 saniyelik TTL önbelleği kullanılıyor.
+- Bugün ön-yüklemesinden 800 ms sonra DEBE arka planda ön-yükleniyor.
+
 ## [1.3.0] - 2026-11-25
 ### Eklenen
 - Entry taslakları: yazılan entry otomatik kaydedilir, composer açılışında geri yüklenebilir.

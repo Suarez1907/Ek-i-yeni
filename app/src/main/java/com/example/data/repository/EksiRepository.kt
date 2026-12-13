@@ -45,6 +45,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
@@ -532,16 +534,23 @@ class EksiRepository @Inject constructor(
      * başlıkları içinden eşleşenleri 0 milisaniye gecikmeyle döndürür.
      */
     fun getInstantLocalTopicMatches(query: String): List<TopicItem> {
-        val cleanQuery = query.trim().lowercase()
+        val locale = Locale("tr", "TR")
+        val cleanQuery = query.trim().lowercase(locale)
         if (cleanQuery.length < 2) return emptyList()
         return cachedKnownTopics.values
-            .filter { it.title.lowercase().contains(cleanQuery) }
+            .filter { topic ->
+                val normalizedTitle = topic.title.trim().lowercase(locale)
+                normalizedTitle.startsWith(cleanQuery) ||
+                    normalizedTitle.split(Regex("\\s+")).any { it.startsWith(cleanQuery) }
+            }
             .sortedWith(
-                compareByDescending<TopicItem> { it.title.lowercase().startsWith(cleanQuery) }
+                compareByDescending<TopicItem> {
+                    it.title.trim().lowercase(locale).startsWith(cleanQuery)
+                }
                     .thenByDescending { it.entryCount }
             )
-            .distinctBy { it.title.trim().lowercase() }
-            .take(8)
+            .distinctBy { it.title.trim().lowercase(locale) }
+            .take(5)
     }
 
     /**
@@ -574,7 +583,18 @@ class EksiRepository @Inject constructor(
                 )
             }
 
-            if (parsedTitles.isEmpty() && parsedNicks.isEmpty()) {
+            val isValidAutocompleteJson = runCatching {
+                val trimmed = rawResponse.trim()
+                trimmed.startsWith("{") && trimmed.endsWith("}") &&
+                    JSONObject(trimmed).let { json ->
+                        json.has("Titles") || json.has("titles") ||
+                            json.has("Nicks") || json.has("nicks")
+                    }
+            }.getOrDefault(false)
+
+            // Geçerli ama boş autocomplete JSON yanıtı hata değildir; tam sayfa
+            // /basliklar/ara fallback'ine düşmek gereksiz ağ isteği üretir.
+            if (!isValidAutocompleteJson && parsedTitles.isEmpty() && parsedNicks.isEmpty()) {
                 val searchFallbackUrl = eksiParser.buildSearchUrl(
                     filter = SearchFilter(keywords = cleanQuery),
                     page = 1
@@ -593,12 +613,12 @@ class EksiRepository @Inject constructor(
             }
 
             val enrichedRemoteTitles = parsedTitles.map { remoteTopic ->
-                val cached = cachedKnownTopics[remoteTopic.title.trim().lowercase()]
+                val cached = cachedKnownTopics[remoteTopic.title.trim().lowercase(Locale("tr", "TR"))]
                 cached ?: remoteTopic
             }
 
-            val mergedTitles = (localMatches + enrichedRemoteTitles)
-                .distinctBy { it.title.trim().lowercase() }
+            val mergedTitles = (enrichedRemoteTitles + localMatches)
+                .distinctBy { it.title.trim().lowercase(Locale("tr", "TR")) }
                 .take(12)
 
             cacheKnownTopics(mergedTitles)
