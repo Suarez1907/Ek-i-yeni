@@ -185,6 +185,7 @@ class EksinViewModel @Inject constructor(
     val isBugunLoading: StateFlow<Boolean> = repository.isBugunLoading
     val isBugunApproximate: StateFlow<Boolean> = repository.isBugunApproximate
     private var bugunPrefetchJob: Job? = null
+    private var debePrefetchJob: Job? = null
     private val initialBugunPrefetchScheduled = AtomicBoolean(false)
 
     // 1. KANALLAR SEKMESİ (#spor, #teknoloji, #siyaset, #ekonomi, ...)
@@ -538,7 +539,37 @@ class EksinViewModel @Inject constructor(
         bugunPrefetchJob = viewModelScope.launch(Dispatchers.IO) {
             delay(500L)
             prefetchBugunTopics(forceRefresh = false)
+            // Bugün prefetch'inden 800ms sonra DEBE'yi arka planda ön-yükle.
+            debePrefetchJob?.cancel()
+            debePrefetchJob = viewModelScope.launch(Dispatchers.IO) {
+                delay(800L)
+                prefetchDebeInBackground()
+            }
         }
+    }
+
+    /**
+     * DEBE listesini arka planda sessizce ön-yükler; zaten yüklü ise ağ isteği atmaz.
+     * Başarısız olursa UI durumunu Error'a çevirmez, kullanıcı DEBE sekmesini açtığında
+     * normal yükleme yolu devreye girer.
+     */
+    private suspend fun prefetchDebeInBackground() {
+        val currentState = _debeAndStatsUiState.value
+        if (currentState is DebeAndStatsUiState.Success && currentState.items.isNotEmpty()) return
+        if (_debeAndStatsCategory.value != DebeAndStatsCategory.DEBE) return
+        val result = repository.fetchDebeItems()
+        val items = result.getOrNull() ?: return
+        if (items.isEmpty()) return
+        val subtitle = "Dünün En Beğenilen ${items.size} Entry'si (DEBE)"
+        _debeAndStatsUiState.value = DebeAndStatsUiState.Success(
+            items = items,
+            subtitle = subtitle
+        )
+        enrichItemsWithFavoriteCountsInBackground(
+            initialItems = items,
+            subtitle = subtitle,
+            sortDescendingAfterUpdate = false
+        )
     }
 
     /**
@@ -850,17 +881,16 @@ class EksinViewModel @Inject constructor(
         )
 
         autocompleteJob = viewModelScope.launch {
-            delay(250L)
+            delay(300L)
             if (_searchQuery.value.trim() != trimmed) return@launch
+            // Repository zaten uzak sonuçları yerel eşleşmelerin önüne koyarak
+            // birleştiriyor; burada ikinci bir birleştirme yapma.
             val (remoteTitles, remoteNicks) = repository.fetchAutocompleteSuggestions(trimmed)
             if (_searchQuery.value.trim() != trimmed) return@launch
-            val mergedTitles = (instantLocalMatches + remoteTitles)
-                .distinctBy { it.title.trim().lowercase() }
-                .take(12)
             _autocompleteState.value = AutocompleteSuggestionState(
                 query = trimmed,
                 isLoading = false,
-                titleSuggestions = mergedTitles,
+                titleSuggestions = remoteTitles,
                 nickSuggestions = remoteNicks
             )
         }
@@ -934,7 +964,8 @@ class EksinViewModel @Inject constructor(
                 topic.url.contains("a=debe", ignoreCase = true)
 
             val startPage: Int
-            if (preferTodayMode && !isDirectEntry) {
+            val useAllModeForUnknownCount = topic.entryCount <= 0
+            if (preferTodayMode && !isDirectEntry && !useAllModeForUnknownCount) {
                 _topicFilterMode.value = TopicFilterMode.TODAY_POPULAR
                 _restoredReadState.value = null
                 startPage = 1
@@ -956,7 +987,8 @@ class EksinViewModel @Inject constructor(
             _totalPages.value = startPage.coerceAtLeast(1)
             goToPage(
                 targetPage = startPage,
-                forceRefresh = true,
+                // entryCount bilinmiyorsa çift isteği önlemek için 90 sn TTL önbelleğini kullan.
+                forceRefresh = !useAllModeForUnknownCount,
                 preserveRestoredReadState = true
             )
         }
@@ -1759,6 +1791,7 @@ class EksinViewModel @Inject constructor(
         refreshCookieState()
         initialBugunPrefetchScheduled.set(false)
         bugunPrefetchJob?.cancel()
+        debePrefetchJob?.cancel()
         repository.clearBugunCache()
         _refreshTrigger.value += 1
         loadDebeAndStats()
@@ -1909,6 +1942,7 @@ class EksinViewModel @Inject constructor(
     }
 
     override fun onCleared() {
+        debePrefetchJob?.cancel()
         MemoryTrimRegistry.unregister(MEMORY_TRIM_KEY)
         super.onCleared()
     }

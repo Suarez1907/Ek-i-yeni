@@ -45,8 +45,8 @@ import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -1553,11 +1553,20 @@ class WebViewFetchBridge @Inject constructor(
         if (isCloudflareChallengeHtml(body, 200, false)) return false
         val trimmed = body.trim()
         if (trimmed.startsWith("<")) return false
-        if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false
+        // Boş autocomplete listesi dahil geçerli JSON object/array yanıtını kabul et;
+        // HTML ve Cloudflare challenge sayfaları yukarıda elenir.
         return try {
-            val json = JSONObject(trimmed)
-            json.has("Titles") || json.has("titles") ||
-                json.has("Nicks") || json.has("nicks")
+            when {
+                trimmed.startsWith("{") && trimmed.endsWith("}") -> {
+                    JSONObject(trimmed)
+                    true
+                }
+                trimmed.startsWith("[") && trimmed.endsWith("]") -> {
+                    org.json.JSONArray(trimmed)
+                    true
+                }
+                else -> false
+            }
         } catch (_: Throwable) {
             false
         }
