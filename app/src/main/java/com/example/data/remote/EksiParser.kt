@@ -714,7 +714,20 @@ class EksiParser @Inject constructor() {
         }
 
         val existingDayParam = extractDayParameter(normalized)
+        val existingQueryParam = runCatching {
+            Uri.parse(normalized).getQueryParameter("q")?.takeIf { it.isNotBlank() }
+        }.getOrNull()
         val uriBuilder = Uri.parse(cleanPathUrl).buildUpon()
+
+        // q parametresi varsa koru
+        if (existingQueryParam != null) {
+            uriBuilder.appendQueryParameter("q", existingQueryParam)
+            // q varken ALL modunda doğrudan /?q=... olarak kalması isteniyor
+            if (safePage > 1) {
+                uriBuilder.appendQueryParameter("p", safePage.toString())
+            }
+            return uriBuilder.build().toString()
+        }
 
         when (filterMode) {
             TopicFilterMode.TODAY_POPULAR -> {

@@ -1013,9 +1013,8 @@ class EksiRepository @Inject constructor(
             // Önce tam sayfa bir kez çekilir. Yalnızca boş dönerse AJAX ve /basliklar/debe denenir;
             // böylece normal durumda tek bir ağ isteği yapılır.
             val candidates = listOf(
-                "$baseDomain/debe" to false,
-                "$baseDomain/debe" to true,
-                "$baseDomain/basliklar/debe" to true
+                "$baseDomain/basliklar/debe" to true,
+                "$baseDomain/debe" to false
             )
             for ((url, isAjax) in candidates) {
                 val html = runCatching {
