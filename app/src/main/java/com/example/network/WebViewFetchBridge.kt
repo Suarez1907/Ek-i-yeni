@@ -45,7 +45,8 @@ import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -148,6 +149,28 @@ class WebViewFetchBridge @Inject constructor(
 
     @Volatile
     private var activeBaseDomainInternal: String? = null
+
+
+    /**
+     * OkHttp Cloudflare challenge yediğinde sonraki isteklerin doğrudan WebView JS
+     * fetch() kanalını kullanması için sticky transport bitiş zamanı (elapsedRealtime).
+     * 0 = pasif. Süre dolunca tercih kendiliğinden kalkar.
+     */
+    private val preferJsFetchUntilMs = AtomicLong(0L)
+
+    private fun markPreferJsFetch() {
+        preferJsFetchUntilMs.set(
+            SystemClock.elapsedRealtime() + PREFER_JS_FETCH_TTL_MS
+        )
+    }
+
+    private fun isPreferJsFetchActive(): Boolean {
+        val untilMs = preferJsFetchUntilMs.get()
+        if (untilMs <= 0L) return false
+        if (SystemClock.elapsedRealtime() < untilMs) return true
+        preferJsFetchUntilMs.compareAndSet(untilMs, 0L)
+        return false
+    }
 
     private val domVerifiedState = AtomicBoolean(false)
     private val domVerifiedInitialized = AtomicBoolean(false)
@@ -606,9 +629,16 @@ class WebViewFetchBridge @Inject constructor(
         // AŞAMA 1: Doğrudan OkHttp isteği. Önce aktif alan adı denenir; kısa bir süre içinde
         // yanıt gelmezse yedek alan adları da paralel denenir ve ilk geçerli yanıt kullanılır.
         // Eskiden alan adları sırayla deneniyordu ve her biri 16 saniyeye kadar bekletebiliyordu.
-        val directRace = raceDirectFetchAcrossDomains(rawUrl, candidateDomains, isAjax)
+        // Sticky transport: OkHttp yakın zamanda Cloudflare challenge yediyse
+        // doğrudan HTTP yarışını atla, doğrudan WebView JS fetch() kanalına git.
+        val directRace = if (isPreferJsFetchActive()) {
+            DirectRaceOutcome(winner = null, sawChallenge = false)
+        } else {
+            raceDirectFetchAcrossDomains(rawUrl, candidateDomains, isAjax)
+        }
         if (directRace.sawChallenge) {
             lastSawCloudflareChallenge = true
+            markPreferJsFetch()
         }
         directRace.winner?.let { winner ->
             onDomainSucceeded(winner.domain, winner.result.finalUrl)
@@ -746,6 +776,13 @@ class WebViewFetchBridge @Inject constructor(
                     ) ?: continue
                     if (result.isCloudflareChallenge) {
                         sawChallenge.set(true)
+                        markPreferJsFetch()
+                        if (order == 0) {
+                            // Aktif domain challenge yedi: yedek domainleri beklemeden
+                            // yarışı bitir; çağıran WebView JS fetch kanalına geçecek.
+                            winner.complete(null)
+                            return@launch
+                        }
                     }
                     if (result.statusCode in 200..299 &&
                         result.html.isNotBlank() &&
@@ -796,7 +833,10 @@ class WebViewFetchBridge @Inject constructor(
                 .header("Accept-Language", "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7")
                 .header("Referer", "$baseDomain/")
 
-            if (isAjax) {
+            if (isAutocompleteUrl(targetUrl)) {
+                requestBuilder.header("X-Requested-With", "XMLHttpRequest")
+                requestBuilder.header("Accept", AUTOCOMPLETE_ACCEPT_HEADER)
+            } else if (isAjax) {
                 requestBuilder.header("X-Requested-With", "XMLHttpRequest")
                 requestBuilder.header("Accept", "text/html, */*; q=0.01")
                 requestBuilder.header("X-Force-Ajax", "true")
@@ -1083,7 +1123,9 @@ class WebViewFetchBridge @Inject constructor(
         val relativeOrFullUrl = toSameOriginFetchTarget(targetUrl, baseDomain)
         val quotedRequestId = JSONObject.quote(requestId)
         val quotedUrl = JSONObject.quote(relativeOrFullUrl)
-        val acceptHeader = if (isAjax) {
+        val acceptHeader = if (isAutocompleteUrl(targetUrl)) {
+            AUTOCOMPLETE_ACCEPT_HEADER
+        } else if (isAjax) {
             "text/html, */*; q=0.01"
         } else {
             "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
@@ -1496,8 +1538,36 @@ class WebViewFetchBridge @Inject constructor(
             lower.endsWith("/debe")
     }
 
+    private fun isAutocompleteUrl(url: String): Boolean {
+        return try {
+            val path = Uri.parse(url).path.orEmpty()
+            path.contains("/autocomplete/", ignoreCase = true) ||
+                path.endsWith("/autocomplete", ignoreCase = true)
+        } catch (_: Throwable) {
+            url.contains("/autocomplete/", ignoreCase = true)
+        }
+    }
+
+    private fun isValidAutocompleteJson(body: String): Boolean {
+        if (body.isBlank()) return false
+        if (isCloudflareChallengeHtml(body, 200, false)) return false
+        val trimmed = body.trim()
+        if (trimmed.startsWith("<")) return false
+        if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false
+        return try {
+            val json = JSONObject(trimmed)
+            json.has("Titles") || json.has("titles") ||
+                json.has("Nicks") || json.has("nicks")
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun hasRelevantContentForUrl(url: String, html: String): Boolean {
         if (html.isBlank()) return false
+        if (isAutocompleteUrl(url)) {
+            return isValidAutocompleteJson(html)
+        }
         if (isLeftFrameOrSearchUrl(url)) {
             if (hasTopicListElements(html)) return true
             if (url.contains("/basliklar/olay", ignoreCase = true) && hasEksiDomElements(html)) {
@@ -1898,6 +1968,9 @@ class WebViewFetchBridge @Inject constructor(
 
         private const val JS_FETCH_TIMEOUT_MS = 8_500L
         private const val DIRECT_RACE_STAGGER_MS = 1_500L
+        private const val PREFER_JS_FETCH_TTL_MS = 10 * 60_000L
+        private const val AUTOCOMPLETE_ACCEPT_HEADER =
+            "application/json, text/javascript, */*; q=0.01"
         private const val FULL_PAGE_LOAD_TIMEOUT_MS = 10_000L
 
         private const val EMPTY_LEFT_FRAME_HTML = """
