@@ -1,6 +1,8 @@
 package com.example.data.repository
 
 import android.net.Uri
+import android.os.SystemClock
+import android.util.LruCache
 import android.webkit.CookieManager
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
@@ -28,6 +30,7 @@ import com.example.data.model.TopicPageData
 import com.example.data.remote.EksiParser
 import com.example.network.WebViewCookieJar
 import com.example.network.WebViewFetchBridge
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -187,6 +190,7 @@ class EksiRepository @Inject constructor(
     }
 
     fun clearGundemCache() {
+        webViewFetchBridge.invalidateCachedResponses("/basliklar/gundem")
         gundemPage1UrlCache.clear()
         _gundemTopics.value = emptyList()
     }
@@ -199,6 +203,7 @@ class EksiRepository @Inject constructor(
         inFlightBugunPageJobs.values.forEach { it.cancel() }
         inFlightBugunPageJobs.clear()
         bugunPageCache.clear()
+        webViewFetchBridge.invalidateCachedResponses("/bugun")
         _bugunTopics.value = emptyList()
     }
 
@@ -211,6 +216,58 @@ class EksiRepository @Inject constructor(
         entryResolvedIdCache.clear()
         entryTopicTitleCache.clear()
         cachedKnownTopics.clear()
+        parsedTopicPages.evictAll()
+    }
+
+    /** Oturum değiştiğinde veya kullanıcı yenilediğinde tüm kişisel/bayat yanıtları atar. */
+    fun invalidateAllContent() {
+        parsedTopicPages.evictAll()
+        authorProfileEntriesCache.clear()
+        webViewFetchBridge.clearCachedResponses()
+    }
+
+    fun clearParsedTopicPages() = parsedTopicPages.evictAll()
+
+    fun invalidateChannelCache(channel: EksiChannel) {
+        webViewFetchBridge.invalidateCachedResponses("/basliklar/kanal/${channel.slug}")
+    }
+
+    fun invalidateDebeCache() {
+        webViewFetchBridge.invalidateCachedResponses("/debe")
+        webViewFetchBridge.invalidateCachedResponses("/istatistik/")
+    }
+
+    fun invalidateOlaylarCache() {
+        webViewFetchBridge.invalidateCachedResponses("/basliklar/olay")
+    }
+
+    private class ParsedTopicPage(val data: TopicPageData, val loadedAtMs: Long)
+
+    /** Ayrıştırılmış başlık sayfaları: geri dönülen veya ön yüklenen başlık beklemeden açılır. */
+    private val parsedTopicPages = LruCache<String, ParsedTopicPage>(PARSED_PAGE_CACHE_SIZE)
+
+    private fun parsedPageKey(
+        url: String,
+        page: Int,
+        filterMode: TopicFilterMode,
+        keyword: String
+    ): String {
+        val path = url.substringAfter("://", url).substringAfter('/')
+        return "$filterMode|$page|${keyword.trim()}|$path"
+    }
+
+    /** Sayfa bellekte tazeyse ağa çıkmadan döndürür. */
+    fun peekTopicPage(
+        url: String,
+        page: Int,
+        filterMode: TopicFilterMode,
+        inTopicSearchKeyword: String = ""
+    ): TopicPageData? {
+        val key = parsedPageKey(url, page.coerceAtLeast(1), filterMode, inTopicSearchKeyword)
+        val cached = parsedTopicPages.get(key) ?: return null
+        if (SystemClock.elapsedRealtime() - cached.loadedAtMs <= PARSED_PAGE_TTL_MS) return cached.data
+        parsedTopicPages.remove(key)
+        return null
     }
 
     fun getCachedBugunPage(page: Int): BugunPageCacheEntry? {
@@ -328,6 +385,9 @@ class EksiRepository @Inject constructor(
             }
             if (safePage == 1) {
                 _isBugunApproximate.value = true
+            } else if (!_isBugunApproximate.value) {
+                // Gerçek "bugün" listesi bitti; sonuna ilgisiz gündem/kanal başlıkları ekleme.
+                return@withContext emptyList()
             }
 
             // 1c & 2) `/basliklar/bugun` boş veya Gündem ile aynı döndüğünde:
@@ -1018,10 +1078,16 @@ class EksiRepository @Inject constructor(
                 "$baseDomain/basliklar/debe" to true,
                 "$baseDomain/debe" to false
             )
+            var lastError: Throwable? = null
             for ((url, isAjax) in candidates) {
-                val html = runCatching {
+                val html = try {
                     webViewFetchBridge.fetchHtml(rawUrl = url, isAjax = isAjax)
-                }.getOrDefault("")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    lastError = e
+                    ""
+                }
                 if (html.isBlank()) continue
                 val parsed = withContext(Dispatchers.Default) {
                     eksiParser.parseDebeEntriesList(html)
@@ -1031,8 +1097,10 @@ class EksiRepository @Inject constructor(
                     return@withContext Result.success(parsed.map { applyCachedFavoriteMetadata(it) })
                 }
             }
+            lastError?.let { return@withContext Result.failure(it) }
             Result.success(emptyList())
         } catch (e: Throwable) {
+            if (e is CancellationException) throw e
             Result.failure(e)
         }
     }
@@ -1098,6 +1166,7 @@ class EksiRepository @Inject constructor(
                 return@withContext Result.success(compiledTopTopics)
             }
         } catch (e: Throwable) {
+            if (e is CancellationException) throw e
             Result.failure(e)
         }
     }
@@ -1389,109 +1458,71 @@ class EksiRepository @Inject constructor(
     /**
      * Direct Page State Mimarisi:
      * Başlığın SADECE istenen `page` (`?p=X`) sayfasını çeker ve ayrıştırır.
+     *
+     * "Bugün" modunda dönen her entry istenen güne aittir. Bugün entry yoksa sonuç boştur; hiçbir
+     * durumda sessizce tüm başlığa geçilmez (kullanıcı isterse "Tümünü Göster"e basar).
      */
     suspend fun fetchSingleTopicPage(
-        initialTopicUrl: String,
-        resolvedCleanTopicUrl: String? = null,
+        topicUrl: String,
         page: Int,
         filterMode: TopicFilterMode,
         inTopicSearchKeyword: String = "",
-        trackedFallbackAlreadyActive: Boolean = false,
-        todayFallbackAlreadyActive: Boolean = false
+        forceRefresh: Boolean = false
     ): Result<TopicPageData> = withContext(Dispatchers.IO) {
         try {
             val safePage = page.coerceAtLeast(1)
-            val baseForRequest = resolvedCleanTopicUrl?.takeIf {
-                it.isNotBlank() && !eksiParser.isDirectSingleEntryUrl(it)
-            } ?: initialTopicUrl
-
-            val effectiveFilterMode = if (todayFallbackAlreadyActive && filterMode == TopicFilterMode.TODAY_POPULAR) {
-                TopicFilterMode.ALL
-            } else {
-                filterMode
+            if (!forceRefresh) {
+                peekTopicPage(topicUrl, safePage, filterMode, inTopicSearchKeyword)
+                    ?.let { return@withContext Result.success(it) }
             }
 
-            val targetUrl = eksiParser.buildTopicPageUrl(
-                baseOrRawUrl = baseForRequest,
-                page = safePage,
-                filterMode = effectiveFilterMode,
-                searchKeywordInTopic = inTopicSearchKeyword,
-                forceStripTracked = trackedFallbackAlreadyActive || (safePage > 1),
-                forceAllEntriesFallback = todayFallbackAlreadyActive
-            )
-
-            val primaryHtml = webViewFetchBridge.fetchHtml(
-                rawUrl = targetUrl,
-                isAjax = false
-            )
-            var resultPageData = withContext(Dispatchers.Default) {
-                eksiParser.parseTopicPage(
-                    html = primaryHtml,
-                    requestedUrl = targetUrl,
-                    fallbackPage = safePage,
-                    usedTrackedFallback = trackedFallbackAlreadyActive,
-                    usedTodayFallback = todayFallbackAlreadyActive
+            suspend fun load(
+                baseUrl: String,
+                pageToLoad: Int = safePage,
+                mode: TopicFilterMode = filterMode
+            ): TopicPageData {
+                val url = eksiParser.buildTopicPageUrl(
+                    baseOrRawUrl = baseUrl,
+                    page = pageToLoad,
+                    filterMode = mode,
+                    searchKeywordInTopic = inTopicSearchKeyword
                 )
+                val html = webViewFetchBridge.fetchHtml(
+                    rawUrl = url,
+                    isAjax = false,
+                    bypassCache = forceRefresh
+                )
+                return withContext(Dispatchers.Default) {
+                    eksiParser.parseTopicPage(html = html, requestedUrl = url, fallbackPage = pageToLoad)
+                }
             }
 
-            if (resultPageData.entries.isEmpty() && eksiParser.containsTrackedParam(targetUrl)) {
-                val cleanFallbackUrl = eksiParser.buildTopicPageUrl(
-                    baseOrRawUrl = eksiParser.stripTrackedParameters(initialTopicUrl),
+            val isTodayMode = filterMode == TopicFilterMode.TODAY_POPULAR &&
+                !eksiParser.isDirectSingleEntryUrl(topicUrl)
+            val isTracked = eksiParser.containsTrackedParam(topicUrl)
+            val cleanUrl = eksiParser.stripTrackedParameters(topicUrl)
+
+            var data = load(topicUrl)
+            // Olaylar (`?a=tracked`) okunduktan sonra boş döner; aynı modda filtresiz adresi dene.
+            if (isTracked && data.entries.isEmpty()) {
+                data = load(cleanUrl).copy(usedTrackedFallback = true)
+            }
+            if (isTodayMode && (!isTracked || data.usedTrackedFallback)) {
+                data = restrictToRequestedDay(
+                    eksiParser = eksiParser,
+                    primary = data,
+                    day = if (isTracked) null else eksiParser.extractDayParameter(topicUrl),
                     page = safePage,
-                    filterMode = TopicFilterMode.ALL,
-                    searchKeywordInTopic = inTopicSearchKeyword,
-                    forceStripTracked = true,
-                    forceAllEntriesFallback = true
+                    cleanUrl = cleanUrl,
+                    load = { url, pageToLoad, mode -> load(url, pageToLoad, mode) }
                 )
-                val fallbackHtml = webViewFetchBridge.fetchHtml(
-                    rawUrl = cleanFallbackUrl,
-                    isAjax = false
-                )
-                resultPageData = withContext(Dispatchers.Default) {
-                    eksiParser.parseTopicPage(
-                        html = fallbackHtml,
-                        requestedUrl = cleanFallbackUrl,
-                        fallbackPage = safePage,
-                        usedTrackedFallback = true,
-                        usedTodayFallback = todayFallbackAlreadyActive
-                    )
-                }
-            }
-
-            if (safePage == 1 &&
-                resultPageData.entries.isEmpty() &&
-                (effectiveFilterMode == TopicFilterMode.TODAY_POPULAR || eksiParser.containsTodayPopularParam(targetUrl))
-            ) {
-                val allEntriesFallbackUrl = eksiParser.buildTopicPageUrl(
-                    baseOrRawUrl = eksiParser.stripTrackedParameters(baseForRequest),
-                    page = 1,
-                    filterMode = TopicFilterMode.ALL,
-                    searchKeywordInTopic = inTopicSearchKeyword,
-                    forceStripTracked = true,
-                    forceAllEntriesFallback = true
-                )
-                val fallbackHtml = webViewFetchBridge.fetchHtml(
-                    rawUrl = allEntriesFallbackUrl,
-                    isAjax = false
-                )
-                resultPageData = withContext(Dispatchers.Default) {
-                    eksiParser.parseTopicPage(
-                        html = fallbackHtml,
-                        requestedUrl = allEntriesFallbackUrl,
-                        fallbackPage = 1,
-                        usedTrackedFallback = resultPageData.usedTrackedFallback,
-                        usedTodayFallback = true
-                    )
-                }
             }
 
             val finalEntries = if (filterMode == TopicFilterMode.LINKS_ONLY) {
-                resultPageData.entries.filter { it.hasExternalLink }
+                data.entries.filter { it.hasExternalLink }
             } else {
-                resultPageData.entries
-            }.map { entry ->
-                entry.copy(pageNumber = safePage)
-            }
+                data.entries
+            }.map { it.copy(pageNumber = safePage) }
 
             for (entry in finalEntries) {
                 if (entry.id.isNotBlank() && entry.favoriteCount >= 0) {
@@ -1502,15 +1533,20 @@ class EksiRepository @Inject constructor(
                 }
             }
 
-            val finalPageCount = resultPageData.pageCount.coerceAtLeast(safePage)
-            Result.success(
-                resultPageData.copy(
-                    currentPage = safePage,
-                    pageCount = finalPageCount,
-                    entries = finalEntries
-                )
+            val result = data.copy(
+                currentPage = safePage,
+                pageCount = data.pageCount.coerceAtLeast(safePage),
+                entries = finalEntries
             )
+            if (finalEntries.isNotEmpty()) {
+                parsedTopicPages.put(
+                    parsedPageKey(topicUrl, safePage, filterMode, inTopicSearchKeyword),
+                    ParsedTopicPage(result, SystemClock.elapsedRealtime())
+                )
+            }
+            Result.success(result)
         } catch (e: Throwable) {
+            if (e is CancellationException) throw e
             Result.failure(e)
         }
     }
@@ -1550,6 +1586,7 @@ class EksiRepository @Inject constructor(
                 firstPageParsed.copy(entries = firstPageParsed.entries.take(5))
             )
         } catch (e: Throwable) {
+            if (e is CancellationException) throw e
             Result.failure(e)
         }
     }
@@ -1635,6 +1672,7 @@ class EksiRepository @Inject constructor(
                 Result.success(username)
             }
         } catch (e: Throwable) {
+            if (e is CancellationException) throw e
             Result.failure(e)
         }
     }
@@ -1712,6 +1750,7 @@ class EksiRepository @Inject constructor(
                 )
             }
         } catch (e: Throwable) {
+            if (e is CancellationException) throw e
             Result.failure(e)
         }
     }
@@ -1741,6 +1780,7 @@ class EksiRepository @Inject constructor(
             val profile = eksiParser.parseAuthorProfile(html, cleanNick)
             Result.success(profile)
         } catch (e: Throwable) {
+            if (e is CancellationException) throw e
             Result.failure(e)
         }
     }
@@ -1809,6 +1849,7 @@ class EksiRepository @Inject constructor(
             }
             Result.success(eksiParser.parseMessageThreads(html))
         } catch (e: Throwable) {
+            if (e is CancellationException) throw e
             Result.failure(e)
         }
     }
@@ -1833,6 +1874,7 @@ class EksiRepository @Inject constructor(
             )
             Result.success(eksiParser.parseMessageThreadDetail(html, participantNick))
         } catch (e: Throwable) {
+            if (e is CancellationException) throw e
             Result.failure(e)
         }
     }
@@ -1903,10 +1945,14 @@ class EksiRepository @Inject constructor(
                 )
             }
         } catch (e: Throwable) {
+            if (e is CancellationException) throw e
             Result.failure(e)
         }
     }
 }
+
+private const val PARSED_PAGE_CACHE_SIZE = 40
+private const val PARSED_PAGE_TTL_MS = 3 * 60_000L
 
 class LeftFramePagingSource(
     private val section: LeftFrameSection,
@@ -1980,6 +2026,7 @@ class LeftFramePagingSource(
                 nextKey = nextKey
             )
         } catch (e: Throwable) {
+            if (e is CancellationException) throw e
             LoadResult.Error(e)
         }
     }
@@ -2017,6 +2064,9 @@ class BugunTopicsPagingSource(
                 )
             }
 
+            if (items.isEmpty() && page > 1) {
+                return LoadResult.Page(data = emptyList(), prevKey = page - 1, nextKey = null)
+            }
             if (items.isEmpty()) {
                 return LoadResult.Error(
                     IllegalStateException("Bugün başlıkları şu anda yüklenemedi. Tekrar deneyin.")
@@ -2031,6 +2081,7 @@ class BugunTopicsPagingSource(
                 nextKey = nextKey
             )
         } catch (e: Throwable) {
+            if (e is CancellationException) throw e
             LoadResult.Error(e)
         }
     }
@@ -2118,6 +2169,7 @@ class ChannelTopicsPagingSource(
                 nextKey = nextKey
             )
         } catch (e: Throwable) {
+            if (e is CancellationException) throw e
             LoadResult.Error(e)
         }
     }
@@ -2174,6 +2226,7 @@ class SearchTopicsPagingSource(
                 nextKey = nextKey
             )
         } catch (e: Throwable) {
+            if (e is CancellationException) throw e
             LoadResult.Error(e)
         }
     }

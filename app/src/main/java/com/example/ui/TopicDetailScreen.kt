@@ -112,6 +112,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -213,6 +214,19 @@ fun TopicDetailScreen(
                 message = "Entry gönderildi",
                 duration = SnackbarDuration.Short
             )
+        }
+    }
+    // Sayfa değişimi başarısızsa önceki entry'ler ekranda kalır; hatayı sessizce yutma.
+    LaunchedEffect(pageUiState) {
+        val error = pageUiState as? TopicPageUiState.Error ?: return@LaunchedEffect
+        if (metadata?.entries.isNullOrEmpty()) return@LaunchedEffect
+        val result = snackbarHostState.showSnackbar(
+            message = "Sayfa ${error.targetPage} yüklenemedi",
+            actionLabel = "Tekrar dene",
+            duration = SnackbarDuration.Short
+        )
+        if (result == SnackbarResult.ActionPerformed) {
+            viewModel.goToPage(targetPage = error.targetPage, forceRefresh = true)
         }
     }
     val listState = rememberLazyListState()
@@ -440,10 +454,8 @@ fun TopicDetailScreen(
                                     append("Sayfa $safeCurrentPage / $safeTotalPages")
                                     val meta = metadata
                                     if (meta != null) {
-                                        if (activeFilterMode == TopicFilterMode.TODAY_POPULAR && !meta.usedTodayFallback) {
+                                        if (activeFilterMode == TopicFilterMode.TODAY_POPULAR) {
                                             append(" • Bugün")
-                                        } else if (meta.usedTodayFallback) {
-                                            append(" • Tüm Başlık (Bugün Entry Yok)")
                                         } else if (meta.usedTrackedFallback) {
                                             append(" • Takipten")
                                         }
@@ -854,8 +866,6 @@ fun TopicDetailScreen(
                                                     fontSize = 13.sp
                                                 )
                                                 val modeHint = when {
-                                                    metadata?.usedTodayFallback == true ->
-                                                        "Bugün yeni entry girilmediği için tüm başlık gösteriliyor • 1. sayfadan açmak için dokunun"
                                                     metadata?.isSingleEntryView == true ->
                                                         "Tekil DEBE / Entry görünümü • Başlığın 1. sayfasından itibaren tümünü yükle"
                                                     activeFilterMode == TopicFilterMode.TODAY_POPULAR ->
@@ -873,6 +883,27 @@ fun TopicDetailScreen(
                                         }
                                     }
                                 }
+                            }
+                        }
+
+                        if (currentEntries.isEmpty() && pageUiState is TopicPageUiState.Success) {
+                            item(key = "no_entries_message", contentType = "no_entries") {
+                                Text(
+                                    text = when (activeFilterMode) {
+                                        TopicFilterMode.TODAY_POPULAR ->
+                                            "Bu başlığa bugün entry girilmemiş."
+                                        TopicFilterMode.SUKELA_TODAY ->
+                                            "Bu başlıkta bugün şükelalanan entry yok."
+                                        else -> "Gösterilecek entry bulunamadı."
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = OledTextSecondary,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 32.dp)
+                                        .testTag("topic_no_entries_message")
+                                )
                             }
                         }
 

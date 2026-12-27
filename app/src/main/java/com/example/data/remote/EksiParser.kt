@@ -371,6 +371,44 @@ class EksiParser @Inject constructor() {
         return nowMillis - createdMillis <= maxAgeDays.toLong() * oneDayMs
     }
 
+    /** Entry'nin yazıldığı günü (`dd.MM.yyyy ...`) `yyyy-MM-dd` olarak döndürür; okunamazsa `null`. */
+    fun entryDayIso(dateText: String): String? {
+        val match = ENTRY_DATE_REGEX.find(dateText.substringBefore("~")) ?: return null
+        val (day, month, year) = match.destructured
+        return "$year-${month.padStart(2, '0')}-${day.padStart(2, '0')}"
+    }
+
+    /** Ekşi Sözlük saatine (İstanbul) göre [daysAgo] gün önceki gün, `yyyy-MM-dd`. */
+    fun dayIso(daysAgo: Int = 0, nowMillis: Long = System.currentTimeMillis()): String {
+        val calendar = java.util.Calendar.getInstance(ENTRY_TIME_ZONE).apply {
+            timeInMillis = nowMillis
+            add(java.util.Calendar.DAY_OF_MONTH, -daysAgo)
+        }
+        return String.format(
+            java.util.Locale.ROOT,
+            "%04d-%02d-%02d",
+            calendar.get(java.util.Calendar.YEAR),
+            calendar.get(java.util.Calendar.MONTH) + 1,
+            calendar.get(java.util.Calendar.DAY_OF_MONTH)
+        )
+    }
+
+    /**
+     * "Bugün" görünümüne ait entry'leri seçer. [day] verilirse yalnızca o gün, verilmezse
+     * (`?a=popular`, son 24 saat) dün ve bugün yazılanlar kalır. Tarihi okunamayan entry elenmez.
+     */
+    fun keepEntriesOfDay(
+        entries: List<EntryItem>,
+        day: String?,
+        nowMillis: Long = System.currentTimeMillis()
+    ): List<EntryItem> {
+        val yesterday = dayIso(daysAgo = 1, nowMillis = nowMillis)
+        return entries.filter { entry ->
+            val entryDay = entryDayIso(entry.date) ?: return@filter true
+            if (day.isNullOrBlank()) entryDay >= yesterday else entryDay == day
+        }
+    }
+
     /**
      * Bir DEBE veya tekil entry detay sayfasının HTML'inden `data-favorite-count` (veya `.favorite-count`)
      * değerini, yazar bilgisini, oluşturma tarihini ve o entry'nin ait olduğu gerçek başlık adını
@@ -684,9 +722,7 @@ class EksiParser @Inject constructor() {
         baseOrRawUrl: String,
         page: Int,
         filterMode: TopicFilterMode = TopicFilterMode.ALL,
-        searchKeywordInTopic: String = "",
-        forceStripTracked: Boolean = false,
-        forceAllEntriesFallback: Boolean = false
+        searchKeywordInTopic: String = ""
     ): String {
         val normalized = normalizeUrl(baseOrRawUrl)
         // Autocomplete URL'leri `https://eksisozluk.com/?q=kastamonu` biçimindedir;
@@ -699,19 +735,20 @@ class EksiParser @Inject constructor() {
         val safePage = page.coerceAtLeast(1)
 
         // Eğer DEBE veya doğrudan tekil `/entry/{id}` linkine tıklandıysa ve ilk sayfadaysak:
-        if (safePage == 1 && isDirectSingleEntryUrl(cleanPathUrl) && !forceStripTracked && !forceAllEntriesFallback) {
+        if (safePage == 1 && isDirectSingleEntryUrl(cleanPathUrl)) {
             return cleanPathUrl
         }
 
-        // Olaylar sekmesinden gelen `?a=tracked` URL'si 1. sayfada korunur (boş dönerse fallback yapılır)
-        if (safePage == 1 &&
-            (filterMode == TopicFilterMode.ALL || filterMode == TopicFilterMode.TODAY_POPULAR) &&
+        // Olaylar sekmesinden gelen `?a=tracked` URL'si tüm sayfalarda korunur (boş dönerse fallback yapılır)
+        if ((filterMode == TopicFilterMode.ALL || filterMode == TopicFilterMode.TODAY_POPULAR) &&
             searchKeywordInTopic.isBlank() &&
-            !forceStripTracked &&
-            !forceAllEntriesFallback &&
             containsTrackedParam(normalized)
         ) {
-            return normalized
+            if (safePage == 1) return normalized
+            return Uri.parse(normalized).buildUpon()
+                .appendQueryParameter("p", safePage.toString())
+                .build()
+                .toString()
         }
 
         val existingDayParam = extractDayParameter(normalized)
@@ -730,12 +767,10 @@ class EksiParser @Inject constructor() {
 
         when (filterMode) {
             TopicFilterMode.TODAY_POPULAR -> {
-                if (!forceAllEntriesFallback) {
-                    if (!existingDayParam.isNullOrBlank()) {
-                        uriBuilder.appendQueryParameter("day", existingDayParam)
-                    } else {
-                        uriBuilder.appendQueryParameter("a", "popular")
-                    }
+                if (!existingDayParam.isNullOrBlank()) {
+                    uriBuilder.appendQueryParameter("day", existingDayParam)
+                } else {
+                    uriBuilder.appendQueryParameter("a", "popular")
                 }
             }
             TopicFilterMode.ALL,
@@ -782,9 +817,7 @@ class EksiParser @Inject constructor() {
     fun parseTopicPage(
         html: String,
         requestedUrl: String,
-        fallbackPage: Int = 1,
-        usedTrackedFallback: Boolean = false,
-        usedTodayFallback: Boolean = false
+        fallbackPage: Int = 1
     ): TopicPageData {
         val doc: Document = Jsoup.parse(html, BASE_URL)
 
@@ -826,8 +859,6 @@ class EksiParser @Inject constructor() {
                 currentPage = fallbackPage,
                 pageCount = 1,
                 entries = emptyList(),
-                usedTrackedFallback = usedTrackedFallback,
-                usedTodayFallback = usedTodayFallback,
                 isSingleEntryView = false
             )
         }
@@ -897,11 +928,10 @@ class EksiParser @Inject constructor() {
         } ?: canonicalUrl
 
         // Aktif filtre sorgu URL'si: Eğer istek `?a=popular` veya `?day=YYYY-MM-DD` (veya `?a=dailynice`, `?a=nice`)
-        // ile yapıldıysa ve tümüne fallback yapılmadıysa, kanonik URL üzerinde bu sorgu parametresini koru!
+        // ile yapıldıysa, kanonik URL üzerinde bu sorgu parametresini koru!
         val activeFilterQueryUrl = buildPreservedFilterUrl(
             cleanCanonicalUrl = resolvedCanonicalUrl,
-            requestedUrl = requestedUrl,
-            usedTodayFallback = usedTodayFallback
+            requestedUrl = requestedUrl
         )
 
         return TopicPageData(
@@ -913,19 +943,16 @@ class EksiParser @Inject constructor() {
             currentPage = if (isSingleEntry) 1 else currentPage,
             pageCount = if (isSingleEntry) 1 else pageCount,
             entries = entries,
-            usedTrackedFallback = usedTrackedFallback,
-            usedTodayFallback = usedTodayFallback,
             isSingleEntryView = isSingleEntry
         )
     }
 
     private fun buildPreservedFilterUrl(
         cleanCanonicalUrl: String,
-        requestedUrl: String,
-        usedTodayFallback: Boolean
+        requestedUrl: String
     ): String {
         val cleanBase = stripTrackedParameters(cleanCanonicalUrl)
-        if (usedTodayFallback || isDirectSingleEntryUrl(cleanBase)) {
+        if (isDirectSingleEntryUrl(cleanBase)) {
             return cleanBase
         }
         return runCatching {
@@ -936,6 +963,12 @@ class EksiParser @Inject constructor() {
             val builder = Uri.parse(cleanBase).buildUpon()
             when {
                 !dayParam.isNullOrBlank() -> builder.appendQueryParameter("day", dayParam)
+                aParam.equals("tracked", ignoreCase = true) -> {
+                    builder.appendQueryParameter("a", "tracked")
+                    reqUri.getQueryParameter("snapshot")?.let {
+                        builder.appendQueryParameter("snapshot", it)
+                    }
+                }
                 aParam.equals("popular", ignoreCase = true) -> builder.appendQueryParameter("a", "popular")
                 aParam.equals("dailynice", ignoreCase = true) -> builder.appendQueryParameter("a", "dailynice")
                 aParam.equals("nice", ignoreCase = true) -> builder.appendQueryParameter("a", "nice")

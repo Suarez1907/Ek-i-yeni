@@ -83,7 +83,7 @@ class WebViewCookieJar @Inject constructor() : CookieJar {
                     }
                 }
             }
-            manager.flush()
+            scheduleDebouncedFlush(manager)
         } catch (e: Throwable) {
             Log.w(TAG, "syncFromWebViewCookieManager uyarısı: ${e.message}")
         }
