@@ -25,22 +25,27 @@ import com.example.util.PerfLog
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.Dispatcher
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import org.json.JSONObject
 import org.jsoup.Jsoup
+import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -49,6 +54,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * İçeriğin canlı Ekşi Sözlük sunucusundan mı yoksa Wayback Machine (`web.archive.org`)
@@ -93,7 +100,7 @@ private data class CachedHtmlEntry(
  * 2. Eşzamanlı aynı URL isteklerini (`inFlightRequests`) tek bir ağ çağrısında birleştirir (deduplication),
  *    başarılı yanıtları 90 saniye TTL önbellekte tutar ve Wayback Machine negatif yanıtlarını 5 dakika
  *    boyunca tekrar denemez.
- * 3. Arka plan `WebView` 5 dakika boyunca kullanılmazsa ana iş parçacığında `destroy()` edilerek
+ * 3. Arka plan `WebView` 15 dakika boyunca kullanılmazsa ana iş parçacığında `destroy()` edilerek
  *    bellekten tamamen temizlenir (hibernation) ve sonraki ihtiyaçta yeniden oluşturulur.
  * 4. Cold start performansını korumak için constructor veya `init` bloğunda `SharedPreferences`,
  *    `CookieManager` veya `WebView` başlatmaz; tamamı ilk erişimde tembel (lazy) olarak yüklenir.
@@ -120,6 +127,8 @@ class WebViewFetchBridge @Inject constructor(
     private val directHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .cookieJar(cookieJar)
+            // Varsayılan sınır (alan adı başına 5) ön yüklemeler sürerken açılan başlığı kuyrukta bekletir.
+            .dispatcher(Dispatcher().apply { maxRequestsPerHost = 16 })
             .addInterceptor(UserAgentInterceptor(userAgentProvider))
             .connectTimeout(6, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
@@ -132,8 +141,9 @@ class WebViewFetchBridge @Inject constructor(
     private val pendingFetchRequests =
         ConcurrentHashMap<String, CompletableDeferred<FetchBridgeResult>>()
 
-    private val inFlightRequests =
-        ConcurrentHashMap<String, CompletableDeferred<String>>()
+    private val fetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val inFlightRequests = RequestCoalescer<String>(fetchScope)
 
     @Volatile
     private var pendingPageLoadDeferred: CompletableDeferred<FetchBridgeResult>? = null
@@ -162,6 +172,11 @@ class WebViewFetchBridge @Inject constructor(
         preferJsFetchUntilMs.set(
             SystemClock.elapsedRealtime() + PREFER_JS_FETCH_TTL_MS
         )
+        runCatching {
+            prefs.edit()
+                .putLong(KEY_PREFER_JS_UNTIL_WALL_MS, System.currentTimeMillis() + PREFER_JS_PERSIST_MS)
+                .apply()
+        }
     }
 
     private fun isPreferJsFetchActive(): Boolean {
@@ -198,8 +213,6 @@ class WebViewFetchBridge @Inject constructor(
     @Volatile
     private var lastVerifiedHomeHtml: String? = null
 
-    private val _lastContentSource = MutableStateFlow(ContentSource.LIVE)
-    val lastContentSource: StateFlow<ContentSource> = _lastContentSource.asStateFlow()
 
     private val urlContentSourceLock = Any()
     private val urlContentSourceMap = object : LruCache<String, ContentSource>(1000) {}
@@ -291,7 +304,7 @@ class WebViewFetchBridge @Inject constructor(
 
     private fun normalizeSourceKey(url: String): String {
         return url.trim()
-            .replace(Regex("([?&])_=\\d+"), "")
+            .replace(CACHE_BUSTER_REGEX, "")
             .trimEnd('?', '&')
     }
 
@@ -333,8 +346,41 @@ class WebViewFetchBridge @Inject constructor(
         }
     }
 
+    /**
+     * Yolunda [pathPart] geçen adreslerin önbelleğe alınmış yanıtlarını siler. "Yenile" eylemleri
+     * bunu çağırır; aksi halde 90 saniye boyunca aynı eski liste geri gelir.
+     */
+    fun invalidateCachedResponses(pathPart: String) {
+        if (pathPart.isBlank()) return
+        synchronized(responseTtlCacheLock) {
+            responseTtlCache.snapshot().keys
+                .filter { it.contains(pathPart, ignoreCase = true) }
+                .forEach { responseTtlCache.remove(it) }
+        }
+    }
+
+    fun clearCachedResponses() {
+        synchronized(responseTtlCacheLock) { responseTtlCache.evictAll() }
+    }
+
+    /**
+     * Önceki oturumda doğrudan HTTP Cloudflare'e takıldıysa istekler WebView üzerinden gider.
+     * Bu durumda WebView'ı ilk istekle aynı anda hazırlamaya başlar.
+     */
+    fun warmUpIfNeeded() {
+        if (!WebViewCookieJar.isHardwareWebViewSupported()) return
+        fetchScope.launch {
+            val needsWebView = runCatching {
+                prefs.getLong(KEY_PREFER_JS_UNTIL_WALL_MS, 0L) > System.currentTimeMillis()
+            }.getOrDefault(false)
+            if (needsWebView) {
+                preferJsFetchUntilMs.set(SystemClock.elapsedRealtime() + PREFER_JS_FETCH_TTL_MS)
+                runCatching { ensureRealOriginLoaded(getActiveBaseDomain()) }
+            }
+        }
+    }
+
     private fun recordUrlContentSource(url: String, source: ContentSource) {
-        _lastContentSource.value = source
         val normalized = normalizeSourceKey(url)
         synchronized(urlContentSourceLock) {
             if (normalized.isNotBlank()) {
@@ -359,9 +405,8 @@ class WebViewFetchBridge @Inject constructor(
             ""
         }
         synchronized(urlContentSourceLock) {
-            if (urlContentSourceMap.get(normalized) == ContentSource.WAYBACK_ARCHIVE) {
-                return true
-            }
+            // Tam adresin kaynağı biliniyorsa aynı yolun başka filtresi sonucu değiştirmesin.
+            urlContentSourceMap.get(normalized)?.let { return it == ContentSource.WAYBACK_ARCHIVE }
             if (pathOnly.isNotBlank() &&
                 urlContentSourceMap.get(pathOnly) == ContentSource.WAYBACK_ARCHIVE
             ) {
@@ -432,7 +477,6 @@ class WebViewFetchBridge @Inject constructor(
         cookieJar.syncFromWebViewCookieManager(verifiedUrl)
         cookieJar.flush()
         markDomVerified(getActiveBaseDomain())
-        _lastContentSource.value = ContentSource.LIVE
 
         if (!extractedOuterHtml.isNullOrBlank() && hasTopicListElements(extractedOuterHtml)) {
             lastVerifiedHomeHtml = extractedOuterHtml
@@ -483,45 +527,17 @@ class WebViewFetchBridge @Inject constructor(
                 }
             }
 
-            if (!bypassCache) {
-                inFlightRequests[cacheKey]?.let { existingDeferred ->
-                    return existingDeferred.await()
+            return inFlightRequests.run(key = cacheKey, fresh = bypassCache) {
+                try {
+                    withTimeout(FETCH_HTML_TOTAL_TIMEOUT_MS) {
+                        performNetworkFetchChain(rawUrl = rawUrl, isAjax = isAjax, cacheKey = cacheKey)
+                    }
+                } catch (timeoutErr: TimeoutCancellationException) {
+                    throw IOException(
+                        "Ekşi Sözlük yanıt süresi 30 saniyeyi aştı (zaman aşımı). Lütfen tekrar deneyin.",
+                        timeoutErr
+                    )
                 }
-            }
-
-            val createdDeferred = CompletableDeferred<String>()
-            val activeDeferred = if (!bypassCache) {
-                val prior = inFlightRequests.putIfAbsent(cacheKey, createdDeferred)
-                if (prior != null) {
-                    return prior.await()
-                }
-                createdDeferred
-            } else {
-                inFlightRequests[cacheKey] = createdDeferred
-                createdDeferred
-            }
-
-            try {
-                val html = withTimeout(FETCH_HTML_TOTAL_TIMEOUT_MS) {
-                    performNetworkFetchChain(rawUrl = rawUrl, isAjax = isAjax, cacheKey = cacheKey)
-                }
-                activeDeferred.complete(html)
-                return html
-            } catch (timeoutErr: TimeoutCancellationException) {
-                val ioTimeout = IOException(
-                    "Ekşi Sözlük yanıt süresi 30 saniyeyi aştı (zaman aşımı). Lütfen tekrar deneyin.",
-                    timeoutErr
-                )
-                activeDeferred.completeExceptionally(ioTimeout)
-                throw ioTimeout
-            } catch (cancelErr: CancellationException) {
-                activeDeferred.cancel(cancelErr)
-                throw cancelErr
-            } catch (err: Throwable) {
-                activeDeferred.completeExceptionally(err)
-                throw err
-            } finally {
-                inFlightRequests.remove(cacheKey, activeDeferred)
             }
         } finally {
             PerfLog.logDuration("fetchHtml", SystemClock.elapsedRealtime() - startMs)
@@ -665,7 +681,9 @@ class WebViewFetchBridge @Inject constructor(
             onDomainSucceeded(winner.domain, winner.result.finalUrl)
             recordUrlContentSource(rawUrl, ContentSource.LIVE)
             recordUrlContentSource(winner.url, ContentSource.LIVE)
-            putTtlCachedEntry(cacheKey, winner.result.html, ContentSource.LIVE)
+            if (!winner.isEmptyAnswer) {
+                putTtlCachedEntry(cacheKey, winner.result.html, ContentSource.LIVE)
+            }
             return winner.result.html
         }
 
@@ -686,193 +704,154 @@ class WebViewFetchBridge @Inject constructor(
             } else {
                 candidateDomains
             }
-        var triedVerifiedDomainOnly = restrictedToVerified
-        // Doğrulanmış domain'e ağ üzerinden ulaşılıp ulaşılamadığını izle: HTTP yanıtı
-        // gelmiş ama içerik boş/uyumsuzsa domain ayaktadır; sorun ölü domain değil,
-        // o ucun boş/uyumsuz içerik dönmesidir. Bu durumda yedek domain döngüsüne
-        // girilmez ve doğrulanmış durum temizlenmez.
+        // Doğrulanmış domain HTTP yanıtı verdiyse ayaktadır: yedek domainler denenmez ve
+        // doğrulanmış durum temizlenmez.
         var verifiedDomainResponded = false
-        for (candidateDomain in domainsForWebView) {
-            val urlsToTryOnDomain = buildEndpointVariantsForDomain(rawUrl, candidateDomain)
-
-            // AŞAMA 2: Gerçek cihazda Chromium WebView üzerinden JS fetch() ve loadUrl()
-            if (hardwareWebViewSupported) {
-                scheduleIdleWebViewHibernation()
-                val originReady = ensureRealOriginLoaded(candidateDomain)
-                if (originReady) {
-                    for (candidateUrl in urlsToTryOnDomain) {
-                        val effectiveAjax = if (candidateUrl.endsWith("/debe")) false else isAjax
-                        val jsFetchResult = executeJsFetch(
-                            targetUrl = candidateUrl,
-                            baseDomain = candidateDomain,
-                            isAjax = effectiveAjax
-                        )
-                        scheduleIdleWebViewHibernation()
-                        if (jsFetchResult != null) {
-                            if (triedVerifiedDomainOnly && jsFetchResult.statusCode > 0) {
-                                verifiedDomainResponded = true
-                            }
-                            if (jsFetchResult.isCloudflareChallenge) {
-                                lastSawCloudflareChallenge = true
-                            }
-                            if (jsFetchResult.statusCode in 200..299 &&
-                                jsFetchResult.html.isNotBlank() &&
-                                !jsFetchResult.isCloudflareChallenge &&
-                                hasRelevantContentForUrl(candidateUrl, jsFetchResult.html)
-                            ) {
-                                onDomainSucceeded(candidateDomain, jsFetchResult.finalUrl)
-                                recordUrlContentSource(rawUrl, ContentSource.LIVE)
-                                recordUrlContentSource(candidateUrl, ContentSource.LIVE)
-                                putTtlCachedEntry(cacheKey, jsFetchResult.html, ContentSource.LIVE)
-                                return jsFetchResult.html
-                            }
-                        }
-                    }
-                }
-
-                // AŞAMA 3: Görünmez WebView içinde tam sayfa yüklemesi (loadUrl -> outerHTML / in-page fetch)
-                for (candidateUrl in urlsToTryOnDomain) {
-                    val effectiveAjax = if (candidateUrl.endsWith("/debe")) false else isAjax
-                    val fullPageResult = loadUrlAndExtractOuterHtml(
-                        targetUrl = candidateUrl,
-                        baseDomain = candidateDomain,
-                        isAjax = effectiveAjax
-                    )
-                    scheduleIdleWebViewHibernation()
-                    if (fullPageResult != null) {
-                        if (triedVerifiedDomainOnly &&
-                            (fullPageResult.statusCode > 0 || fullPageResult.html.isNotBlank())
-                        ) {
-                            verifiedDomainResponded = true
-                        }
-                        if (fullPageResult.isCloudflareChallenge) {
-                            lastSawCloudflareChallenge = true
-                        }
-                        if (fullPageResult.html.isNotBlank() &&
-                            !fullPageResult.isCloudflareChallenge &&
-                            hasRelevantContentForUrl(candidateUrl, fullPageResult.html)
-                        ) {
-                            onDomainSucceeded(candidateDomain, fullPageResult.finalUrl)
-                            recordUrlContentSource(rawUrl, ContentSource.LIVE)
-                            recordUrlContentSource(candidateUrl, ContentSource.LIVE)
-                            putTtlCachedEntry(cacheKey, fullPageResult.html, ContentSource.LIVE)
-                            return fullPageResult.html
-                        }
-                    }
+        if (hardwareWebViewSupported) {
+            for (candidateDomain in domainsForWebView) {
+                val attempt = fetchViaWebView(rawUrl, candidateDomain, isAjax, cacheKey)
+                attempt.html?.let { return it }
+                if (restrictedToVerified && attempt.responded) verifiedDomainResponded = true
+                if (attempt.sawChallenge) {
+                    // Yedek domainler de aynı doğrulamayı ister; kullanıcıyı bekletme.
+                    lastSawCloudflareChallenge = true
+                    break
                 }
             }
         }
 
-        // Doğrulanmış domain challenge olmadan başarısız olduysa (timeout/DNS/ağ hatası)
-        // durumu temizle ve aynı istekte kalan aday domain'leri de dene. Challenge
-        // görüldüyse aşağıdaki mevcut yol (clearDomVerified + challenge olayı) korunur;
-        // yedekler de aynı challenge'ı vereceği için burada tekrar denenmez.
-        if (triedVerifiedDomainOnly && !lastSawCloudflareChallenge && !verifiedDomainResponded) {
+        if (restrictedToVerified && !lastSawCloudflareChallenge && !verifiedDomainResponded) {
             clearDomVerified()
-            val remainingDomains = candidateDomains.filter { it != verified }
-            for (candidateDomain in remainingDomains) {
-                val urlsToTryOnDomain = buildEndpointVariantsForDomain(rawUrl, candidateDomain)
-
-                // AŞAMA 2 (yedek): Gerçek cihazda Chromium WebView üzerinden JS fetch()
-                if (hardwareWebViewSupported) {
-                    scheduleIdleWebViewHibernation()
-                    val originReady = ensureRealOriginLoaded(candidateDomain)
-                    if (originReady) {
-                        for (candidateUrl in urlsToTryOnDomain) {
-                            val effectiveAjax = if (candidateUrl.endsWith("/debe")) false else isAjax
-                            val jsFetchResult =
-                                executeJsFetch(
-                                    targetUrl = candidateUrl,
-                                    baseDomain = candidateDomain,
-                                    isAjax = effectiveAjax,
-                                )
-                            scheduleIdleWebViewHibernation()
-                            if (jsFetchResult != null) {
-                                if (jsFetchResult.isCloudflareChallenge) {
-                                    lastSawCloudflareChallenge = true
-                                }
-                                if (jsFetchResult.statusCode in 200..299 &&
-                                    jsFetchResult.html.isNotBlank() &&
-                                    !jsFetchResult.isCloudflareChallenge &&
-                                    hasRelevantContentForUrl(candidateUrl, jsFetchResult.html)
-                                ) {
-                                    onDomainSucceeded(candidateDomain, jsFetchResult.finalUrl)
-                                    recordUrlContentSource(rawUrl, ContentSource.LIVE)
-                                    recordUrlContentSource(candidateUrl, ContentSource.LIVE)
-                                    putTtlCachedEntry(cacheKey, jsFetchResult.html, ContentSource.LIVE)
-                                    return jsFetchResult.html
-                                }
-                            }
-                        }
-                    }
-
-                    // AŞAMA 3 (yedek): Görünmez WebView içinde tam sayfa yüklemesi
-                    for (candidateUrl in urlsToTryOnDomain) {
-                        val effectiveAjax = if (candidateUrl.endsWith("/debe")) false else isAjax
-                        val fullPageResult =
-                            loadUrlAndExtractOuterHtml(
-                                targetUrl = candidateUrl,
-                                baseDomain = candidateDomain,
-                                isAjax = effectiveAjax,
-                            )
-                        scheduleIdleWebViewHibernation()
-                        if (fullPageResult != null) {
-                            if (fullPageResult.isCloudflareChallenge) {
-                                lastSawCloudflareChallenge = true
-                            }
-                            if (fullPageResult.html.isNotBlank() &&
-                                !fullPageResult.isCloudflareChallenge &&
-                                hasRelevantContentForUrl(candidateUrl, fullPageResult.html)
-                            ) {
-                                onDomainSucceeded(candidateDomain, fullPageResult.finalUrl)
-                                recordUrlContentSource(rawUrl, ContentSource.LIVE)
-                                recordUrlContentSource(candidateUrl, ContentSource.LIVE)
-                                putTtlCachedEntry(cacheKey, fullPageResult.html, ContentSource.LIVE)
-                                return fullPageResult.html
-                            }
-                        }
+            if (hardwareWebViewSupported) {
+                for (candidateDomain in candidateDomains.filter { it != verified }) {
+                    val attempt = fetchViaWebView(rawUrl, candidateDomain, isAjax, cacheKey)
+                    attempt.html?.let { return it }
+                    if (attempt.sawChallenge) {
+                        lastSawCloudflareChallenge = true
+                        break
                     }
                 }
             }
-            triedVerifiedDomainOnly = false
         }
 
         // AŞAMA 4: Doğrudan erişim Cloudflare (403/503) veya emülatör kısıtlamasına takıldığında
         // gerçek Ekşi Sözlük HTML sayfalarını (`2id_` raw identity mirror) çek.
-        val liveMirrorHtml = executeLiveMirrorArchiveFetch(rawUrl)
+        // Arşivde "bugün", şükela veya arama filtresi yoktur; filtreli adrese tüm başlık dönerdi.
+        val liveMirrorHtml =
+            if (isFilteredTopicUrl(rawUrl)) null else executeLiveMirrorArchiveFetch(rawUrl)
         if (!liveMirrorHtml.isNullOrBlank()) {
             // Arşiv kopyası canlı sitenin doğrulandığı anlamına gelmez.
             recordUrlContentSource(rawUrl, ContentSource.WAYBACK_ARCHIVE)
             putTtlCachedEntry(cacheKey, liveMirrorHtml, ContentSource.WAYBACK_ARCHIVE)
+            if (lastSawCloudflareChallenge) emitChallengeEvent()
             return liveMirrorHtml
         }
 
         if (lastSawCloudflareChallenge) {
             clearDomVerified()
-            cloudflareManager.emitChallenge(
-                CloudflareChallengeEvent(
-                    targetUrl = getActiveBaseDomain(),
-                    statusCode = 403,
-                    reason = "Cloudflare güvenlik doğrulaması gerekiyor. Üstteki 'Doğrula' butonuna dokunarak doğrulamayı tamamlayın."
-                )
-            )
+            emitChallengeEvent()
             throw IOException("Cloudflare güvenlik doğrulaması gerekiyor. Lütfen 'Doğrula' butonuna dokunun.")
-        }
-
-        // Hiçbir aday yanıt vermediyse doğrulanmış durumu temizle; sonraki istekler
-        // ölü domain'e kilitlenmek yerine tüm adayları yeniden denesin. Doğrulanmış
-        // domain HTTP yanıtı vermişse (boş/uyumsuz içerik) ayaktadır; temizleme.
-        if (triedVerifiedDomainOnly && !verifiedDomainResponded) {
-            clearDomVerified()
         }
 
         throw IOException("Ekşi Sözlük sunucusundan gerçek zamanlı yanıt alınamadı. İnternet bağlantınızı kontrol edip tekrar deneyin.")
     }
 
+    private fun emitChallengeEvent() {
+        cloudflareManager.emitChallenge(
+            CloudflareChallengeEvent(
+                targetUrl = getActiveBaseDomain(),
+                statusCode = 403,
+                reason = "Cloudflare güvenlik doğrulaması gerekiyor. Üstteki 'Doğrula' butonuna dokunarak doğrulamayı tamamlayın."
+            )
+        )
+    }
+
+    private class WebViewAttempt(
+        val html: String?,
+        val sawChallenge: Boolean,
+        val responded: Boolean
+    )
+
+    /**
+     * Bir domaini arka plan WebView'ı ile dener: önce sayfa içi `fetch()`, sonra tam sayfa yükleme.
+     */
+    private suspend fun fetchViaWebView(
+        rawUrl: String,
+        domain: String,
+        isAjax: Boolean,
+        cacheKey: String
+    ): WebViewAttempt {
+        val urls = buildEndpointVariantsForDomain(rawUrl, domain)
+        var sawChallenge = false
+        var responded = false
+        var emptyAnswer: FetchBridgeResult? = null
+
+        fun accept(url: String, result: FetchBridgeResult): WebViewAttempt {
+            onDomainSucceeded(domain, result.finalUrl)
+            recordUrlContentSource(rawUrl, ContentSource.LIVE)
+            recordUrlContentSource(url, ContentSource.LIVE)
+            putTtlCachedEntry(cacheKey, result.html, ContentSource.LIVE)
+            return WebViewAttempt(result.html, sawChallenge = false, responded = true)
+        }
+
+        scheduleIdleWebViewHibernation()
+        if (ensureRealOriginLoaded(domain)) {
+            for (url in urls) {
+                val ajax = if (url.endsWith("/debe")) false else isAjax
+                val result = executeJsFetch(targetUrl = url, baseDomain = domain, isAjax = ajax)
+                    ?: continue
+                if (result.statusCode > 0) responded = true
+                if (result.isCloudflareChallenge) {
+                    sawChallenge = true
+                } else if (result.statusCode in 200..299 && hasRelevantContentForUrl(url, result.html)) {
+                    return accept(url, result)
+                } else if (emptyAnswer == null && isDefinitiveEmptyAnswer(result, ajax)) {
+                    emptyAnswer = result
+                }
+            }
+            // Site yanıt verdi ama içerik yok (ör. bugün entry girilmemiş): tam sayfa yüklemek
+            // aynı sonucu 10 saniyeye kadar daha geç verir.
+            emptyAnswer?.let {
+                recordUrlContentSource(rawUrl, ContentSource.LIVE)
+                return WebViewAttempt(it.html, sawChallenge = false, responded = true)
+            }
+        }
+
+        for (url in urls) {
+            val ajax = if (url.endsWith("/debe")) false else isAjax
+            val result = loadUrlAndExtractOuterHtml(targetUrl = url, baseDomain = domain, isAjax = ajax)
+                ?: continue
+            if (result.statusCode > 0 || result.html.isNotBlank()) responded = true
+            if (result.isCloudflareChallenge) {
+                sawChallenge = true
+                break
+            }
+            sawChallenge = false
+            if (result.html.isNotBlank() && hasRelevantContentForUrl(url, result.html)) {
+                return accept(url, result)
+            }
+        }
+        scheduleIdleWebViewHibernation()
+        return WebViewAttempt(html = null, sawChallenge = sawChallenge, responded = responded)
+    }
+
+    /**
+     * Sunucunun "içerik yok" dediği kesin yanıt: Ekşi Sözlük sayfası geldi ama liste/entry boş
+     * (200 veya 404). Başka kanal veya domain denemek sonucu değiştirmez. AJAX parçalarında sayfa
+     * iskeleti olmadığı için başarılı ve dolu her yanıt yeterlidir.
+     */
+    private fun isDefinitiveEmptyAnswer(result: FetchBridgeResult, isAjax: Boolean): Boolean {
+        if (result.isCloudflareChallenge || result.html.isBlank()) return false
+        val isSuccess = result.statusCode in 200..299
+        return (isSuccess && isAjax) ||
+            ((isSuccess || result.statusCode == 404) && hasEksiDomElements(result.html))
+    }
+
     private data class DirectRaceWinner(
         val domain: String,
         val url: String,
-        val result: FetchBridgeResult
+        val result: FetchBridgeResult,
+        val isEmptyAnswer: Boolean = false
     )
 
     private data class DirectRaceOutcome(
@@ -899,6 +878,7 @@ class WebViewFetchBridge @Inject constructor(
                     // Aktif alan adı hızlı yanıt verirse yedeklere hiç istek gönderilmez.
                     kotlinx.coroutines.delay(DIRECT_RACE_STAGGER_MS * order)
                 }
+                var emptyAnswer: DirectRaceWinner? = null
                 for ((index, candidateUrl) in buildEndpointVariantsForDomain(rawUrl, domain).withIndex()) {
                     if (winner.isCompleted) return@launch
                     val effectiveAjax = if (candidateUrl.endsWith("/debe")) false else isAjax
@@ -928,7 +908,11 @@ class WebViewFetchBridge @Inject constructor(
                     if (result.isCloudflareChallenge && index == 0) {
                         return@launch
                     }
+                    if (order == 0 && emptyAnswer == null && isDefinitiveEmptyAnswer(result, effectiveAjax)) {
+                        emptyAnswer = DirectRaceWinner(domain, candidateUrl, result, isEmptyAnswer = true)
+                    }
                 }
+                emptyAnswer?.let { winner.complete(it) }
             }
         }
         directRaceScope.launch {
@@ -980,7 +964,7 @@ class WebViewFetchBridge @Inject constructor(
                 )
             }
 
-            directHttpClient.newCall(requestBuilder.build()).execute().use { response ->
+            directHttpClient.newCall(requestBuilder.build()).await().use { response ->
                 val code = response.code
                 val finalUrl = response.request.url.toString()
                 val bodyHtml = response.body?.string().orEmpty()
@@ -999,6 +983,20 @@ class WebViewFetchBridge @Inject constructor(
             Log.d(TAG, "executeDirectHttpFetch tamamlanamadı")
             null
         }
+    }
+
+    /** İptal edildiğinde ağ isteğini de hemen sonlandıran OkHttp çağrısı. */
+    private suspend fun Call.await(): Response = suspendCancellableCoroutine { continuation ->
+        continuation.invokeOnCancellation { cancel() }
+        enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (continuation.isActive) continuation.resumeWithException(e)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                if (continuation.isActive) continuation.resume(response) else response.close()
+            }
+        })
     }
 
     /**
@@ -1217,14 +1215,29 @@ class WebViewFetchBridge @Inject constructor(
                 return@withLock true
             }
 
-            val warmupResult = loadUrlAndExtractOuterHtml(
-                targetUrl = "$baseDomain/",
+            // Aynı kaynaktan (origin) fetch yapabilmek için herhangi bir sayfa yeterli. robots.txt,
+            // reklam ve betik yüklü ana sayfaya göre çok daha hızlı açılır.
+            val lightResult = loadUrlAndExtractOuterHtml(
+                targetUrl = "$baseDomain/robots.txt",
                 baseDomain = baseDomain,
                 isAjax = false
             )
+            val warmupResult = if (lightResult == null || lightResult.html.isBlank()) {
+                lightResult
+            } else if (lightResult.isCloudflareChallenge) {
+                loadUrlAndExtractOuterHtml(
+                    targetUrl = "$baseDomain/",
+                    baseDomain = baseDomain,
+                    isAjax = false
+                )
+            } else {
+                lightResult
+            }
 
             if (warmupResult != null && !warmupResult.isCloudflareChallenge && warmupResult.html.isNotBlank()) {
-                val resolvedOrigin = extractHttpsBaseDomain(warmupResult.finalUrl) ?: baseDomain
+                // Hata sayfası (chrome-error://) origin sayılmaz; oradan yapılan her fetch başarısız olur.
+                val resolvedOrigin = extractHttpsBaseDomain(warmupResult.finalUrl)
+                    ?: return@withLock false
                 initializedOriginDomain = resolvedOrigin
                 setActiveBaseDomain(resolvedOrigin)
                 cookieJar.syncFromWebViewCookieManager(resolvedOrigin)
@@ -1362,8 +1375,9 @@ class WebViewFetchBridge @Inject constructor(
                 !firstResult.isCloudflareChallenge &&
                 firstResult.html.isNotBlank()
             ) {
-                val resolvedOrigin = extractHttpsBaseDomain(firstResult.finalUrl) ?: baseDomain
-                initializedOriginDomain = resolvedOrigin
+                val resolvedOrigin = extractHttpsBaseDomain(firstResult.finalUrl)
+                initializedOriginDomain = resolvedOrigin.orEmpty()
+                if (resolvedOrigin == null) return@withLock null
                 cookieJar.syncFromWebViewCookieManager(resolvedOrigin)
             }
 
@@ -1450,9 +1464,38 @@ class WebViewFetchBridge @Inject constructor(
                     return !(target.scheme.equals("https", ignoreCase = true) && isTrustedEksiHost(target.host))
                 }
 
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): WebResourceResponse? {
+                    if (request == null || request.isForMainFrame) return null
+                    val host = request.url.host
+                    if (isTrustedEksiHost(host) ||
+                        host.equals("cloudflare.com", ignoreCase = true) ||
+                        host?.endsWith(".cloudflare.com", ignoreCase = true) == true
+                    ) {
+                        return null
+                    }
+                    // Reklam ve sayaç betikleri sayfanın "yüklendi" olmasını saniyelerce geciktiriyor.
+                    return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                }
+
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
                     backgroundPageIsTrusted = isUrlOnTrustedEksiHost(url)
+                    // Yeni sayfa eskisinde süren fetch'leri yok eder; zaman aşımını bekletme.
+                    pendingFetchRequests.keys.toList().forEach { id ->
+                        pendingFetchRequests.remove(id)?.complete(
+                            FetchBridgeResult(
+                                statusCode = 0,
+                                finalUrl = getActiveBaseDomain(),
+                                html = "",
+                                hasValidEksiDom = false,
+                                isCloudflareChallenge = false,
+                                deliveryUnknown = true
+                            )
+                        )
+                    }
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
@@ -1741,6 +1784,11 @@ class WebViewFetchBridge @Inject constructor(
             lower.contains("__cf_chl_") ||
             lower.contains("cf_chl_opt") ||
             lower.contains("attention required! | cloudflare")
+    }
+
+    private fun isFilteredTopicUrl(url: String): Boolean {
+        val query = url.substringAfter('?', "").lowercase()
+        return query.split('&').any { it.startsWith("a=") || it.startsWith("day=") }
     }
 
     private fun buildCandidateDomainsList(): List<String> {
@@ -2075,6 +2123,9 @@ class WebViewFetchBridge @Inject constructor(
         private const val TAG = "WebViewFetchBridge"
         private const val PREFS_NAME = "eksin_network_prefs"
         private const val KEY_ACTIVE_DOMAIN = "active_base_domain"
+        private const val KEY_PREFER_JS_UNTIL_WALL_MS = "prefer_js_until_wall_ms"
+        private const val PREFER_JS_PERSIST_MS = 24 * 60 * 60_000L
+        private val CACHE_BUSTER_REGEX = Regex("([?&])_=\\d+")
 
         const val JS_INTERFACE_NAME = "EksinFetchBridge"
         const val PRIMARY_DOMAIN = "https://eksisozluk.com"
@@ -2106,7 +2157,7 @@ class WebViewFetchBridge @Inject constructor(
         private const val FETCH_HTML_TOTAL_TIMEOUT_MS = 30_000L
         private const val RESPONSE_TTL_MS = 90_000L
         private const val WAYBACK_NEGATIVE_TTL_MS = 5 * 60_000L
-        private const val WEBVIEW_IDLE_TIMEOUT_MS = 5 * 60_000L
+        private const val WEBVIEW_IDLE_TIMEOUT_MS = 15 * 60_000L
 
         private const val JS_FETCH_TIMEOUT_MS = 8_500L
         private const val DIRECT_RACE_STAGGER_MS = 1_500L

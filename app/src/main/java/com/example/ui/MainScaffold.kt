@@ -88,6 +88,8 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -145,7 +147,13 @@ import com.example.ui.theme.OledTextPrimary
 import com.example.ui.theme.OledTextSecondary
 import com.example.ui.theme.OledTopicRead
 import com.example.ui.theme.OledTopicUnread
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+
+/** Liste bu kadar süre durduğunda görünen öğeler için ön yükleme başlar. */
+private const val VISIBLE_ITEMS_SETTLE_MS = 350L
 
 /**
  * Tek elle kullanıma uygun Alt Navigasyon Barı sekmeleri:
@@ -267,7 +275,6 @@ fun MainScaffold(
             selectedSection == LeftFrameSection.GUNDEM
         if (alreadyOnGundem) {
             viewModel.forceRefreshGundem()
-            gundemPagingItems.refresh()
             coroutineScope.launch {
                 gundemListState.animateScrollToItem(0)
             }
@@ -544,6 +551,7 @@ fun MainScaffold(
                                         val alreadyOnKanallar = currentDestination == MainNavDestination.KANALLAR
                                         currentDestination = MainNavDestination.KANALLAR
                                         if (alreadyOnKanallar) {
+                                            viewModel.invalidateChannelCache()
                                             channelPagingItems.refresh()
                                             coroutineScope.launch {
                                                 kanallarListState.animateScrollToItem(0)
@@ -656,13 +664,15 @@ fun MainScaffold(
                                 readStateByUrl = readStateByUrl,
                                 lastSeenEntryCounts = lastSeenEntryCounts,
                                 onTopicClick = { topic ->
-                                    viewModel.openTopic(
-                                        topic = topic,
-                                        preferTodayMode = selectedSection != LeftFrameSection.OLAYLAR
-                                    )
+                                    viewModel.openTopic(topic = topic, preferTodayMode = true)
                                 },
                                 onOpenCloudflare = { viewModel.openCloudflareVerification() },
-                                emptyMessage = "$emptyTitle sekmesinde başlık bulunamadı."
+                                emptyMessage = "$emptyTitle sekmesinde başlık bulunamadı.",
+                                onTopicsVisible = { topics ->
+                                    if (selectedSection == LeftFrameSection.GUNDEM) {
+                                        viewModel.prefetchVisibleTopics(topics)
+                                    }
+                                }
                             )
                         }
 
@@ -690,7 +700,8 @@ fun MainScaffold(
                                     )
                                 },
                                 onOpenCloudflare = { viewModel.openCloudflareVerification() },
-                                emptyMessage = "Bugün sekmesinde başlık bulunamadı."
+                                emptyMessage = "Bugün sekmesinde başlık bulunamadı.",
+                                onTopicsVisible = { viewModel.prefetchVisibleTopics(it) }
                             )
                         }
 
@@ -965,6 +976,7 @@ private fun ChannelsScreenContent(
                     selected = isSelected,
                     onClick = {
                         if (isSelected) {
+                            viewModel.invalidateChannelCache()
                             channelPagingItems.refresh()
                             coroutineScope.launch { listState.animateScrollToItem(0) }
                         } else {
@@ -1046,7 +1058,8 @@ private fun ChannelsScreenContent(
             lastSeenEntryCounts = lastSeenEntryCounts,
             onTopicClick = onTopicClick,
             onOpenCloudflare = onOpenCloudflare,
-            emptyMessage = "${selectedChannel.hashtag} kanalında güncel başlık bulunamadı."
+            emptyMessage = "${selectedChannel.hashtag} kanalında güncel başlık bulunamadı.",
+            onTopicsVisible = { viewModel.prefetchVisibleTopics(it) }
         )
     }
 }
@@ -1234,6 +1247,24 @@ private fun DebeAndPeriodicBestsScreenContent(
             }
 
             is DebeAndStatsUiState.Success -> {
+                val latestItems by rememberUpdatedState(state.items)
+                LaunchedEffect(listState) {
+                    snapshotFlow {
+                        if (listState.isScrollInProgress) {
+                            emptyList()
+                        } else {
+                            listState.layoutInfo.visibleItemsInfo.map { it.index to it.key }
+                        }
+                    }
+                        .distinctUntilChanged()
+                        .collectLatest { visible ->
+                            if (visible.isEmpty()) return@collectLatest
+                            delay(VISIBLE_ITEMS_SETTLE_MS)
+                            viewModel.loadRankedDetailsForVisible(
+                                visible.mapNotNull { (index, _) -> latestItems.getOrNull(index) }
+                            )
+                        }
+                }
                 Column(modifier = Modifier.fillMaxSize()) {
                     Surface(
                         color = OledPillGreenBg,
@@ -1256,7 +1287,7 @@ private fun DebeAndPeriodicBestsScreenContent(
                                 text = "Yenile ↻",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = OledTextSecondary,
-                                modifier = Modifier.clickable { viewModel.loadDebeAndStats() }
+                                modifier = Modifier.clickable { viewModel.refreshDebeAndStats() }
                             )
                         }
                     }
@@ -1712,9 +1743,30 @@ private fun TopicPagingList(
     lastSeenEntryCounts: Map<String, Int>,
     onTopicClick: (TopicItem) -> Unit,
     onOpenCloudflare: () -> Unit,
-    emptyMessage: String
+    emptyMessage: String,
+    onTopicsVisible: ((List<TopicItem>) -> Unit)? = null
 ) {
     val refreshState = pagingItems.loadState.refresh
+    val currentOnTopicsVisible by rememberUpdatedState(onTopicsVisible)
+
+    LaunchedEffect(listState, pagingItems) {
+        snapshotFlow {
+            if (listState.isScrollInProgress) {
+                emptyList()
+            } else {
+                listState.layoutInfo.visibleItemsInfo.map { it.index to it.key }
+            }
+        }
+            .distinctUntilChanged()
+            .collectLatest { visible ->
+                if (visible.isEmpty()) return@collectLatest
+                delay(VISIBLE_ITEMS_SETTLE_MS)
+                val topics = visible.mapNotNull { (index, _) ->
+                    if (index < pagingItems.itemCount) pagingItems.peek(index) else null
+                }
+                if (topics.isNotEmpty()) currentOnTopicsVisible?.invoke(topics)
+            }
+    }
 
     Box(
         modifier = Modifier

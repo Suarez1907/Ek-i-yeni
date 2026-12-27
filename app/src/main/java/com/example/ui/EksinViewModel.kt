@@ -43,7 +43,6 @@ import com.example.data.repository.EksiRepository
 import com.example.util.MemoryTrimRegistry
 import com.example.network.CloudflareChallengeEvent
 import com.example.network.CloudflareChallengeManager
-import com.example.network.ContentSource
 import com.example.network.UserAgentProvider
 import com.example.network.WebViewCookieJar
 import com.example.network.WebViewFetchBridge
@@ -57,7 +56,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -272,13 +270,13 @@ class EksinViewModel @Inject constructor(
     val bkzPreviewState: StateFlow<BkzPreviewUiState> = _bkzPreviewState.asStateFlow()
     private var activeBkzJob: Job? = null
 
-    private val _hasCfClearance = MutableStateFlow(webViewFetchBridge.isDomVerified())
+    private val _hasCfClearance = MutableStateFlow(false)
     val hasCfClearance: StateFlow<Boolean> = _hasCfClearance.asStateFlow()
 
-    private val _hasUserSession = MutableStateFlow(cookieJar.hasActiveUserSession())
+    private val _hasUserSession = MutableStateFlow(false)
     val hasUserSession: StateFlow<Boolean> = _hasUserSession.asStateFlow()
 
-    private val _isUserLoggedIn = MutableStateFlow(cookieJar.hasActiveUserSession())
+    private val _isUserLoggedIn = MutableStateFlow(false)
     val isUserLoggedIn: StateFlow<Boolean> = _isUserLoggedIn.asStateFlow()
 
     private val _currentUsername = MutableStateFlow<String?>(null)
@@ -328,7 +326,6 @@ class EksinViewModel @Inject constructor(
     val isGeminiKeyConfigured: StateFlow<Boolean> = _isGeminiKeyConfigured.asStateFlow()
 
     val geminiKeyDecryptionWarning: StateFlow<String?> = geminiHelper.keyDecryptionWarning
-    val lastContentSource: StateFlow<ContentSource> = webViewFetchBridge.lastContentSource
 
     private val _aiImageState = MutableStateFlow<AiImageState>(AiImageState.Idle)
     val aiImageState: StateFlow<AiImageState> = _aiImageState.asStateFlow()
@@ -464,13 +461,6 @@ class EksinViewModel @Inject constructor(
                 }
             }
 
-    val leftFramePagingFlow: Flow<PagingData<TopicItem>> =
-        combine(_selectedSection, _refreshTrigger) { section, _ -> section }
-            .flatMapLatest { section ->
-                repository.getLeftFrameTopicsPager(section)
-            }
-            .cachedIn(viewModelScope)
-
     /**
      * 1. KANALLAR Paging 3 Akışı (`https://eksisozluk.com/basliklar/kanal/{kanal_slug}?p={page}`).
      */
@@ -504,7 +494,9 @@ class EksinViewModel @Inject constructor(
         MemoryTrimRegistry.register(MEMORY_TRIM_KEY) {
             pageMemoryCache.clear()
         }
-        repository.setUserLoggedInState(_hasUserSession.value)
+        // Çerez deposunu ilk kez açmak Chromium'u yükler; ana iş parçacığında ilk kareyi geciktiriyordu.
+        viewModelScope.launch(Dispatchers.IO) { refreshCookieState() }
+        webViewFetchBridge.warmUpIfNeeded()
 
         // 3. KURAL: Uygulama ilk açıldığında Gündem yüklendikten hemen 500ms sonra arka planda
         // sessizce "Bugün" listesini (`prefetchBugunTopics()`) hazırla!
@@ -564,11 +556,6 @@ class EksinViewModel @Inject constructor(
         _debeAndStatsUiState.value = DebeAndStatsUiState.Success(
             items = items,
             subtitle = subtitle
-        )
-        enrichItemsWithFavoriteCountsInBackground(
-            initialItems = items,
-            subtitle = subtitle,
-            sortDescendingAfterUpdate = false
         )
     }
 
@@ -659,8 +646,18 @@ class EksinViewModel @Inject constructor(
     fun selectThemeMode(mode: AppThemeMode) {
         ThemePreferencesManager.saveTheme(appContext, mode)
         _themeMode.value = mode
+        // Bağlantı renkleri ayrıştırma sırasında temaya göre yazılır.
+        pageMemoryCache.clear()
+        repository.clearParsedTopicPages()
         _showThemeDialog.value = false
     }
+
+    fun refreshDebeAndStats() {
+        repository.invalidateDebeCache()
+        loadDebeAndStats()
+    }
+
+    fun invalidateChannelCache() = repository.invalidateChannelCache(_selectedChannel.value)
 
     // 1. KANALLAR YÖNETİMİ
     fun selectChannel(channel: EksiChannel) {
@@ -687,6 +684,7 @@ class EksinViewModel @Inject constructor(
         _debeAndStatsCategory.value = DebeAndStatsCategory.DEBE
         val currentState = _debeAndStatsUiState.value
         val isEmptySuccess = currentState is DebeAndStatsUiState.Success && currentState.items.isEmpty()
+        if (forceReload) repository.invalidateDebeCache()
         if (forceReload || categoryChanged || currentState !is DebeAndStatsUiState.Success || isEmptySuccess) {
             loadDebeAndStats()
         }
@@ -720,6 +718,7 @@ class EksinViewModel @Inject constructor(
 
     fun loadDebeAndStats() {
         activeDebeStatsJob?.cancel()
+        requestedRankedDetails.clear()
         val category = _debeAndStatsCategory.value
         val period = _periodicTimeRange.value
         val tab = _periodicRankingTab.value
@@ -734,11 +733,6 @@ class EksinViewModel @Inject constructor(
                         _debeAndStatsUiState.value = DebeAndStatsUiState.Success(
                             items = list,
                             subtitle = subtitle
-                        )
-                        enrichItemsWithFavoriteCountsInBackground(
-                            initialItems = list,
-                            subtitle = subtitle,
-                            sortDescendingAfterUpdate = false
                         )
                     },
                     onFailure = { err ->
@@ -756,13 +750,6 @@ class EksinViewModel @Inject constructor(
                             items = list,
                             subtitle = subtitle
                         )
-                        if (tab == PeriodicRankingTab.TOP_ENTRIES) {
-                            enrichItemsWithFavoriteCountsInBackground(
-                                initialItems = list,
-                                subtitle = subtitle,
-                                sortDescendingAfterUpdate = true
-                            )
-                        }
                     },
                     onFailure = { err ->
                         _debeAndStatsUiState.value = DebeAndStatsUiState.Error(
@@ -774,54 +761,29 @@ class EksinViewModel @Inject constructor(
         }
     }
 
-    private suspend fun enrichItemsWithFavoriteCountsInBackground(
-        initialItems: List<RankedTopicOrEntryItem>,
-        subtitle: String,
-        sortDescendingAfterUpdate: Boolean
-    ) {
-        if (initialItems.none { it.favoriteCount <= 0 || it.entryId.isNullOrBlank() }) return
+    private val requestedRankedDetails = ConcurrentHashMap.newKeySet<String>()
+    private val rankedDetailsSemaphore = Semaphore(3)
 
-        val workingArray = initialItems.toMutableList()
-        val stateMutex = kotlinx.coroutines.sync.Mutex()
-        val semaphore = Semaphore(4)
-
-        withContext(Dispatchers.IO) {
-            coroutineScope {
-                initialItems.forEachIndexed { index, item ->
-                    if (item.favoriteCount <= 0 || item.entryId.isNullOrBlank()) {
-                        launch {
-                            semaphore.withPermit {
-                                val enriched = repository.fetchAndCacheEntryFavoriteCount(item)
-                                if (enriched.favoriteCount != item.favoriteCount ||
-                                    enriched.badgeText != item.badgeText ||
-                                    enriched.author != item.author ||
-                                    enriched.title != item.title ||
-                                    enriched.entryId != item.entryId
-                                ) {
-                                    stateMutex.lock()
-                                    try {
-                                        workingArray[index] = enriched
-                                        val snapshot = if (sortDescendingAfterUpdate) {
-                                            workingArray
-                                                .sortedByDescending { it.favoriteCount }
-                                                .distinctBy { it.entryId ?: it.url }
-                                                .distinctBy { it.title.trim().lowercase() }
-                                                .mapIndexed { idx, it -> it.copy(rank = idx + 1) }
-                                        } else {
-                                            workingArray.toList()
-                                        }
-                                        _debeAndStatsUiState.value = DebeAndStatsUiState.Success(
-                                            items = snapshot,
-                                            subtitle = subtitle
-                                        )
-                                    } finally {
-                                        stateMutex.unlock()
-                                    }
-                                }
-                            }
-                        }
-                    }
+    /**
+     * Listede o an görünen DEBE/Enler satırlarının eksik beğeni ve yazar bilgisini tamamlar.
+     * Eskiden 50 entry'nin tamamının sayfası açılışta indiriliyor, bu da diğer tüm sayfaları
+     * yavaşlatıyordu. İndirilen sayfa önbellekte kaldığı için satıra dokununca entry hemen açılır.
+     */
+    fun loadRankedDetailsForVisible(items: List<RankedTopicOrEntryItem>) {
+        for (item in items) {
+            if (item.favoriteCount > 0) continue
+            if (!requestedRankedDetails.add(item.url)) continue
+            viewModelScope.launch {
+                val enriched = rankedDetailsSemaphore.withPermit {
+                    repository.fetchAndCacheEntryFavoriteCount(item)
                 }
+                if (enriched == item) return@launch
+                val state = _debeAndStatsUiState.value as? DebeAndStatsUiState.Success ?: return@launch
+                _debeAndStatsUiState.value = state.copy(
+                    items = state.items.map { current ->
+                        if (current.url == item.url) enriched.copy(rank = current.rank, url = current.url) else current
+                    }
+                )
             }
         }
     }
@@ -955,6 +917,8 @@ class EksinViewModel @Inject constructor(
         _inTopicSearchQuery.value = ""
         _authorFilterInTopic.value = null
         _selectedTopic.value = topic
+        // Önceki başlığın entry'leri yeni başlığın altında bir an bile görünmesin.
+        _topicPageUiState.value = TopicPageUiState.Loading(targetPage = 1)
         loadedTopicSessionKey = "${topic.id}|${topic.url}"
 
         // Art arda hızlı açılışlarda önceki başlığın başlangıç sayfası hesabı yeni başlığı ezmesin.
@@ -964,8 +928,9 @@ class EksinViewModel @Inject constructor(
                 topic.url.contains("a=debe", ignoreCase = true)
 
             val startPage: Int
-            val useAllModeForUnknownCount = topic.entryCount <= 0
-            if (preferTodayMode && !isDirectEntry && !useAllModeForUnknownCount) {
+            // Ekşi, günün tek entry'si olan başlıkların yanına sayı yazmaz; sayının bilinmemesi
+            // "Bugün" yerine tüm başlığı açma sebebi değildir.
+            if (preferTodayMode && !isDirectEntry) {
                 _topicFilterMode.value = TopicFilterMode.TODAY_POPULAR
                 _restoredReadState.value = null
                 startPage = 1
@@ -987,10 +952,44 @@ class EksinViewModel @Inject constructor(
             _totalPages.value = startPage.coerceAtLeast(1)
             goToPage(
                 targetPage = startPage,
-                // entryCount bilinmiyorsa çift isteği önlemek için 90 sn TTL önbelleğini kullan.
-                forceRefresh = !useAllModeForUnknownCount,
                 preserveRestoredReadState = true
             )
+        }
+    }
+
+    private var topicPrefetchJob: Job? = null
+
+    /**
+     * Listede durulduğunda görünen ilk birkaç başlığın "Bugün" sayfasını önceden indirir; dokununca
+     * başlık beklemeden açılır. Oturum açıkken çalışmaz: sayfayı indirmek başlığı Ekşi'de okunmuş
+     * sayabilir.
+     */
+    fun prefetchVisibleTopics(topics: List<TopicItem>) {
+        if (_isUserLoggedIn.value || _selectedTopic.value != null ||
+            _pendingCloudflareChallenge.value != null
+        ) {
+            return
+        }
+        val targets = topics.filter { topic ->
+            !topic.url.contains("a=tracked", ignoreCase = true) &&
+                !topic.url.contains("/entry/", ignoreCase = true) &&
+                repository.peekTopicPage(topic.url, 1, TopicFilterMode.TODAY_POPULAR) == null
+        }.take(TOPIC_PREFETCH_LIMIT)
+        topicPrefetchJob?.cancel()
+        if (targets.isEmpty()) return
+        topicPrefetchJob = viewModelScope.launch {
+            val permits = Semaphore(2)
+            targets.forEach { topic ->
+                launch {
+                    permits.withPermit {
+                        repository.fetchSingleTopicPage(
+                            topicUrl = topic.url,
+                            page = 1,
+                            filterMode = TopicFilterMode.TODAY_POPULAR
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -1032,8 +1031,6 @@ class EksinViewModel @Inject constructor(
         val filterMode = _topicFilterMode.value
         val inTopicKeyword = _inTopicSearchQuery.value
         val activeMetadata = _activeTopicMetadata.value
-        val trackedFallbackActive = activeMetadata?.usedTrackedFallback == true
-        val todayFallbackActive = activeMetadata?.usedTodayFallback == true
 
         val baseTopicUrl = when {
             activeMetadata != null &&
@@ -1053,16 +1050,16 @@ class EksinViewModel @Inject constructor(
 
         if (!forceRefresh) {
             val cachedPage = pageMemoryCache[requestedPage]
+                ?: repository.peekTopicPage(baseTopicUrl, requestedPage, filterMode, inTopicKeyword)
             if (cachedPage != null) {
+                pageMemoryCache[requestedPage] = cachedPage
                 applyLoadedPageData(cachedPage)
                 prefetchNextPageInBackground(
                     baseTopicUrl = cachedPage.activeFilterQueryUrl.ifBlank { baseTopicUrl },
                     currentPage = cachedPage.currentPage,
                     totalPages = cachedPage.pageCount,
                     filterMode = filterMode,
-                    inTopicKeyword = inTopicKeyword,
-                    trackedFallbackActive = cachedPage.usedTrackedFallback,
-                    todayFallbackActive = cachedPage.usedTodayFallback
+                    inTopicKeyword = inTopicKeyword
                 )
                 return
             }
@@ -1072,13 +1069,11 @@ class EksinViewModel @Inject constructor(
             _topicPageUiState.value = TopicPageUiState.Loading(targetPage = requestedPage)
 
             val result = repository.fetchSingleTopicPage(
-                initialTopicUrl = baseTopicUrl,
-                resolvedCleanTopicUrl = baseTopicUrl,
+                topicUrl = baseTopicUrl,
                 page = requestedPage,
                 filterMode = filterMode,
                 inTopicSearchKeyword = inTopicKeyword,
-                trackedFallbackAlreadyActive = trackedFallbackActive,
-                todayFallbackAlreadyActive = todayFallbackActive
+                forceRefresh = forceRefresh
             )
 
             result.fold(
@@ -1091,12 +1086,14 @@ class EksinViewModel @Inject constructor(
                         currentPage = pageData.currentPage,
                         totalPages = pageData.pageCount,
                         filterMode = filterMode,
-                        inTopicKeyword = inTopicKeyword,
-                        trackedFallbackActive = pageData.usedTrackedFallback,
-                        todayFallbackActive = pageData.usedTodayFallback
+                        inTopicKeyword = inTopicKeyword
                     )
                 },
                 onFailure = { error ->
+                    // Ekranda önceki sayfa kalıyorsa sayfa numarası da onu göstersin.
+                    _activeTopicMetadata.value?.takeIf { it.entries.isNotEmpty() }?.let {
+                        _currentPage.value = it.currentPage
+                    }
                     _topicPageUiState.value = TopicPageUiState.Error(
                         targetPage = requestedPage,
                         message = error.localizedMessage ?: "Sayfa yüklenemedi."
@@ -1148,9 +1145,7 @@ class EksinViewModel @Inject constructor(
         currentPage: Int,
         totalPages: Int,
         filterMode: TopicFilterMode,
-        inTopicKeyword: String,
-        trackedFallbackActive: Boolean,
-        todayFallbackActive: Boolean
+        inTopicKeyword: String
     ) {
         val nextPage = currentPage + 1
         if (nextPage > totalPages) return
@@ -1159,13 +1154,10 @@ class EksinViewModel @Inject constructor(
         activePrefetchJob?.cancel()
         activePrefetchJob = viewModelScope.launch {
             val result = repository.fetchSingleTopicPage(
-                initialTopicUrl = baseTopicUrl,
-                resolvedCleanTopicUrl = baseTopicUrl,
+                topicUrl = baseTopicUrl,
                 page = nextPage,
                 filterMode = filterMode,
-                inTopicSearchKeyword = inTopicKeyword,
-                trackedFallbackAlreadyActive = trackedFallbackActive,
-                todayFallbackAlreadyActive = todayFallbackActive
+                inTopicSearchKeyword = inTopicKeyword
             )
             result.onSuccess { prefetchedData ->
                 pageMemoryCache[nextPage] = prefetchedData
@@ -1179,7 +1171,7 @@ class EksinViewModel @Inject constructor(
 
     fun refreshCurrentTopicPage() {
         val page = _currentPage.value.coerceAtLeast(1)
-        pageMemoryCache.remove(page)
+        pageMemoryCache.clear()
         goToPage(targetPage = page, forceRefresh = true)
     }
 
@@ -1203,7 +1195,7 @@ class EksinViewModel @Inject constructor(
         _topicFilterMode.value = TopicFilterMode.ALL
         _activeTopicMetadata.value = metadata?.copy(
             activeFilterQueryUrl = resolvedCleanUrl,
-            usedTodayFallback = false,
+            entries = emptyList(),
             isSingleEntryView = false
         )
         val updatedTopic = current.copy(
@@ -1213,7 +1205,7 @@ class EksinViewModel @Inject constructor(
         _selectedTopic.value = updatedTopic
         loadedTopicSessionKey = "${updatedTopic.id}|${updatedTopic.url}"
         _currentPage.value = 1
-        goToPage(targetPage = 1, forceRefresh = true)
+        goToPage(targetPage = 1)
     }
 
     fun openBkzPreview(bkzQuery: String) {
@@ -1272,7 +1264,7 @@ class EksinViewModel @Inject constructor(
         _topicFilterMode.value = TopicFilterMode.SEARCH_IN_TOPIC
         _inTopicSearchQuery.value = "@$cleanAuthor"
         _currentPage.value = 1
-        goToPage(targetPage = 1, forceRefresh = true)
+        goToPage(targetPage = 1)
     }
 
     fun clearAuthorFilterInTopic() {
@@ -1282,7 +1274,7 @@ class EksinViewModel @Inject constructor(
         _inTopicSearchQuery.value = ""
         _topicFilterMode.value = TopicFilterMode.ALL
         _currentPage.value = 1
-        goToPage(targetPage = 1, forceRefresh = true)
+        goToPage(targetPage = 1)
     }
 
     fun toggleSukelaOrFavorite(entry: EntryItem) {
@@ -1359,12 +1351,13 @@ class EksinViewModel @Inject constructor(
             _inTopicSearchQuery.value = ""
         }
         _activeTopicMetadata.value = _activeTopicMetadata.value?.copy(
-            usedTodayFallback = false,
+            // Eski filtrenin entry'leri yenisi yüklenirken ekranda kalmasın.
+            entries = emptyList(),
             activeFilterQueryUrl = _activeTopicMetadata.value?.cleanTopicUrl.orEmpty()
         )
         _topicFilterMode.value = mode
         _currentPage.value = 1
-        goToPage(targetPage = 1, forceRefresh = true)
+        goToPage(targetPage = 1)
     }
 
     fun updateInTopicSearchQuery(keyword: String) {
@@ -1375,7 +1368,7 @@ class EksinViewModel @Inject constructor(
         pageMemoryCache.clear()
         _restoredReadState.value = null
         _currentPage.value = 1
-        goToPage(targetPage = 1, forceRefresh = true)
+        goToPage(targetPage = 1)
     }
 
     fun closeTopicDetail() {
@@ -1521,6 +1514,9 @@ class EksinViewModel @Inject constructor(
         }
     }
 
+    private var activeAuthorProfileJob: Job? = null
+    private var activeThreadDetailJob: Job? = null
+
     fun openAuthorProfile(nick: String) {
         val cleanNick = nick.trim().removePrefix("@")
         if (cleanNick.isEmpty()) return
@@ -1528,7 +1524,8 @@ class EksinViewModel @Inject constructor(
             resetAuthorEntryTab()
         }
         _activeAuthorNick.value = cleanNick
-        viewModelScope.launch {
+        activeAuthorProfileJob?.cancel()
+        activeAuthorProfileJob = viewModelScope.launch {
             _selectedAuthorProfileState.value = ProfileUiState.Loading
             try {
                 repository.fetchAuthorProfile(
@@ -1556,6 +1553,7 @@ class EksinViewModel @Inject constructor(
     }
 
     fun closeAuthorProfile() {
+        activeAuthorProfileJob?.cancel()
         _activeAuthorNick.value = null
         resetAuthorEntryTab()
         _selectedAuthorProfileState.value = ProfileUiState.Idle
@@ -1646,7 +1644,8 @@ class EksinViewModel @Inject constructor(
     fun openMessageThread(thread: MessageThreadItem) {
         activeMessageThread = thread
         _activeThreadDetailState.value = ThreadDetailUiState.Loading(thread.participantNick)
-        viewModelScope.launch {
+        activeThreadDetailJob?.cancel()
+        activeThreadDetailJob = viewModelScope.launch {
             try {
                 repository.fetchMessageThreadDetail(
                     threadUrl = thread.threadUrl,
@@ -1675,6 +1674,7 @@ class EksinViewModel @Inject constructor(
 
     fun closeMessageThread() {
         activeMessageThread = null
+        activeThreadDetailJob?.cancel()
         _activeThreadDetailState.value = ThreadDetailUiState.Hidden
     }
 
@@ -1792,9 +1792,14 @@ class EksinViewModel @Inject constructor(
         initialBugunPrefetchScheduled.set(false)
         bugunPrefetchJob?.cancel()
         debePrefetchJob?.cancel()
+        repository.invalidateAllContent()
         repository.clearBugunCache()
         _refreshTrigger.value += 1
-        loadDebeAndStats()
+        if (TAB_DEBE in _visibleTabs.value) {
+            loadDebeAndStats()
+        } else {
+            _debeAndStatsUiState.value = DebeAndStatsUiState.Loading
+        }
         if (_selectedTopic.value != null) {
             refreshCurrentTopicPage()
         }
@@ -1956,6 +1961,7 @@ class EksinViewModel @Inject constructor(
         const val TAB_ARAMA = "arama"
 
         private const val TAG = "EksinViewModel"
+        private const val TOPIC_PREFETCH_LIMIT = 4
         private const val PREFS_READ_TOPIC_COUNTS = "eksin_read_topic_counts_prefs"
 
         private const val MEMORY_TRIM_KEY = "EksinViewModel"

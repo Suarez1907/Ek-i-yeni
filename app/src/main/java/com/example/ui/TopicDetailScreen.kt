@@ -112,6 +112,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -126,7 +127,6 @@ import com.example.data.model.TopicFilterMode
 import com.example.data.model.TopicItem
 import com.example.data.model.estimatedReadingTimeMinutes
 import com.example.data.remote.EksiParser
-import com.example.network.ContentSource
 import com.example.ui.components.AuthorMiniAvatar
 import com.example.ui.components.EntryListSkeletonShimmer
 import com.example.ui.components.FloatingPagerCapsuleBar
@@ -193,7 +193,6 @@ fun TopicDetailScreen(
     val geminiApiKey by viewModel.geminiApiKey.collectAsStateWithLifecycle()
     val isGeminiKeyConfigured by viewModel.isGeminiKeyConfigured.collectAsStateWithLifecycle()
     val geminiKeyWarning by viewModel.geminiKeyDecryptionWarning.collectAsStateWithLifecycle()
-    val lastContentSource by viewModel.lastContentSource.collectAsStateWithLifecycle()
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
     val showThemeDialog by viewModel.showThemeDialog.collectAsStateWithLifecycle()
 
@@ -215,6 +214,19 @@ fun TopicDetailScreen(
             )
         }
     }
+    // Sayfa değişimi başarısızsa önceki entry'ler ekranda kalır; hatayı sessizce yutma.
+    LaunchedEffect(pageUiState) {
+        val error = pageUiState as? TopicPageUiState.Error ?: return@LaunchedEffect
+        if (metadata?.entries.isNullOrEmpty()) return@LaunchedEffect
+        val result = snackbarHostState.showSnackbar(
+            message = "Sayfa ${error.targetPage} yüklenemedi",
+            actionLabel = "Tekrar dene",
+            duration = SnackbarDuration.Short
+        )
+        if (result == SnackbarResult.ActionPerformed) {
+            viewModel.goToPage(targetPage = error.targetPage, forceRefresh = true)
+        }
+    }
     val listState = rememberLazyListState()
     val topAppBarScrollBehavior = TopAppBarDefaults.enterAlwaysScrollBehavior()
 
@@ -227,8 +239,7 @@ fun TopicDetailScreen(
     val showPagerCapsule = metadata?.isSingleEntryView != true &&
         !topic.url.contains("/entry/", ignoreCase = true)
 
-    val isWaybackArchiveActive = metadata?.isFromWaybackArchive == true ||
-        lastContentSource == ContentSource.WAYBACK_ARCHIVE
+    val isWaybackArchiveActive = metadata?.isFromWaybackArchive == true
 
     val currentEntries: List<EntryItem> = remember(pageUiState, metadata, authorFilter, blockedAuthors) {
         val allEntries = when (val state = pageUiState) {
@@ -440,10 +451,8 @@ fun TopicDetailScreen(
                                     append("Sayfa $safeCurrentPage / $safeTotalPages")
                                     val meta = metadata
                                     if (meta != null) {
-                                        if (activeFilterMode == TopicFilterMode.TODAY_POPULAR && !meta.usedTodayFallback) {
+                                        if (activeFilterMode == TopicFilterMode.TODAY_POPULAR) {
                                             append(" • Bugün")
-                                        } else if (meta.usedTodayFallback) {
-                                            append(" • Tüm Başlık (Bugün Entry Yok)")
                                         } else if (meta.usedTrackedFallback) {
                                             append(" • Takipten")
                                         }
@@ -456,7 +465,8 @@ fun TopicDetailScreen(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.primary,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
                                 )
                                 if (isWaybackArchiveActive) {
                                     Surface(
@@ -471,7 +481,9 @@ fun TopicDetailScreen(
                                             .testTag("wayback_archive_badge")
                                     ) {
                                         Text(
-                                            text = "📦 Arşiv kopyası (Wayback)",
+                                            text = "📦 Arşiv",
+                                            maxLines = 1,
+                                            softWrap = false,
                                             fontSize = 10.sp,
                                             fontWeight = FontWeight.Bold,
                                             color = Color(0xFFFFB74D),
@@ -854,8 +866,6 @@ fun TopicDetailScreen(
                                                     fontSize = 13.sp
                                                 )
                                                 val modeHint = when {
-                                                    metadata?.usedTodayFallback == true ->
-                                                        "Bugün yeni entry girilmediği için tüm başlık gösteriliyor • 1. sayfadan açmak için dokunun"
                                                     metadata?.isSingleEntryView == true ->
                                                         "Tekil DEBE / Entry görünümü • Başlığın 1. sayfasından itibaren tümünü yükle"
                                                     activeFilterMode == TopicFilterMode.TODAY_POPULAR ->
@@ -873,6 +883,27 @@ fun TopicDetailScreen(
                                         }
                                     }
                                 }
+                            }
+                        }
+
+                        if (currentEntries.isEmpty() && pageUiState is TopicPageUiState.Success) {
+                            item(key = "no_entries_message", contentType = "no_entries") {
+                                Text(
+                                    text = when (activeFilterMode) {
+                                        TopicFilterMode.TODAY_POPULAR ->
+                                            "Bu başlığa bugün entry girilmemiş."
+                                        TopicFilterMode.SUKELA_TODAY ->
+                                            "Bu başlıkta bugün şükelalanan entry yok."
+                                        else -> "Gösterilecek entry bulunamadı."
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = OledTextSecondary,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 32.dp)
+                                        .testTag("topic_no_entries_message")
+                                )
                             }
                         }
 

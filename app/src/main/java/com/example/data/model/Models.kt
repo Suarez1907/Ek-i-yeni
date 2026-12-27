@@ -72,7 +72,7 @@ data class WeeklyReadingStats(
 
 /**
  * Başlık içi filtreleme modları:
- * - [TODAY_POPULAR]: Sadece Bugün (son 24 saatte yazılan entry'ler -> `?a=popular` veya `?day=YYYY-MM-DD`, boşsa tümüne fallback)
+ * - [TODAY_POPULAR]: Sadece Bugün (son 24 saatte yazılan entry'ler -> `?a=popular` veya `?day=YYYY-MM-DD`)
  * - [ALL]: Tüm entry'ler (1. sayfadan itibaren tüm başlık -> `?p=1`)
  * - [SUKELA_ALL]: Şükela (Tümü) -> `?a=nice`
  * - [SUKELA_TODAY]: Şükela (Bugün) -> `?a=dailynice`
@@ -292,7 +292,6 @@ data class TopicPageData(
     val pageCount: Int,
     val entries: List<EntryItem>,
     val usedTrackedFallback: Boolean = false,
-    val usedTodayFallback: Boolean = false,
     val isSingleEntryView: Boolean = false,
     val isFromWaybackArchive: Boolean = false
 )

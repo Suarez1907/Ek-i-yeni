@@ -2,6 +2,20 @@
 
 Tüm önemli değişiklikler bu dosyada listelenir.
 
+## [1.4.3] - 2026-12-27
+### Düzeltilen
+- Bazı başlıklarda günün entry'leri yerine tüm başlığın açılması: Ekşi'nin yanına sayı yazmadığı (günün tek entry'si olan) başlıklar artık yalnızca o günün entry'lerini açıyor. Sunucu gün filtresini uygulamazsa entry'ler tarihe göre süzülüyor; bugün entry yoksa tüm başlık yerine bunu söyleyen bir mesaj gösteriliyor.
+- Yeni başlık açılırken önceki başlığın entry'lerinin bir an görünmesi.
+- Sayfa değişimi başarısız olduğunda hata artık "Tekrar dene" seçeneğiyle gösteriliyor ve sayfa numarası geri alınıyor.
+- "Yenile" eylemlerinin 90 saniye boyunca aynı eski listeyi getirmesi.
+- Canlı siteden gelen sayfaların "Arşiv kopyası" olarak etiketlenebilmesi ve bu rozetin başlık çubuğunu bozması.
+- Bugün listesinin sonuna ilgisiz başlıkların eklenmesi.
+### Performans
+- Gündem, Bugün ve Kanallar'da görünen ilk başlıklar önceden indiriliyor (oturum kapalıyken); son açılan sayfalar 3 dakika bellekte tutuluyor.
+- DEBE açılışında bilgisi eksik entry'lerin (50'ye kadar) sayfaları birden indirilmiyor; yalnızca görünen satırların bilgisi tamamlanıyor.
+- Vazgeçilen istekler hemen iptal ediliyor, aynı sayfaya giden istekler birleştiriliyor.
+- Arka plan WebView'ı reklam ve sayaç betiklerini yüklemiyor; çerez deposu ana iş parçacığında açılmıyor.
+
 ## [1.4.2] - 2026-12-13
 ### Düzeltilen
 - Autocomplete başlığına tıklanınca `q` sorgu parametresi korunuyor; ana sayfaya yönlendirme ve yanlış başlık açılması giderildi.
