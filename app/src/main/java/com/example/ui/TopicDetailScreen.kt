@@ -127,7 +127,6 @@ import com.example.data.model.TopicFilterMode
 import com.example.data.model.TopicItem
 import com.example.data.model.estimatedReadingTimeMinutes
 import com.example.data.remote.EksiParser
-import com.example.network.ContentSource
 import com.example.ui.components.AuthorMiniAvatar
 import com.example.ui.components.EntryListSkeletonShimmer
 import com.example.ui.components.FloatingPagerCapsuleBar
@@ -194,7 +193,6 @@ fun TopicDetailScreen(
     val geminiApiKey by viewModel.geminiApiKey.collectAsStateWithLifecycle()
     val isGeminiKeyConfigured by viewModel.isGeminiKeyConfigured.collectAsStateWithLifecycle()
     val geminiKeyWarning by viewModel.geminiKeyDecryptionWarning.collectAsStateWithLifecycle()
-    val lastContentSource by viewModel.lastContentSource.collectAsStateWithLifecycle()
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
     val showThemeDialog by viewModel.showThemeDialog.collectAsStateWithLifecycle()
 
@@ -241,8 +239,7 @@ fun TopicDetailScreen(
     val showPagerCapsule = metadata?.isSingleEntryView != true &&
         !topic.url.contains("/entry/", ignoreCase = true)
 
-    val isWaybackArchiveActive = metadata?.isFromWaybackArchive == true ||
-        lastContentSource == ContentSource.WAYBACK_ARCHIVE
+    val isWaybackArchiveActive = metadata?.isFromWaybackArchive == true
 
     val currentEntries: List<EntryItem> = remember(pageUiState, metadata, authorFilter, blockedAuthors) {
         val allEntries = when (val state = pageUiState) {
@@ -468,7 +465,8 @@ fun TopicDetailScreen(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.primary,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
                                 )
                                 if (isWaybackArchiveActive) {
                                     Surface(
@@ -483,7 +481,9 @@ fun TopicDetailScreen(
                                             .testTag("wayback_archive_badge")
                                     ) {
                                         Text(
-                                            text = "📦 Arşiv kopyası (Wayback)",
+                                            text = "📦 Arşiv",
+                                            maxLines = 1,
+                                            softWrap = false,
                                             fontSize = 10.sp,
                                             fontWeight = FontWeight.Bold,
                                             color = Color(0xFFFFB74D),

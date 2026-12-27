@@ -30,9 +30,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -216,8 +213,6 @@ class WebViewFetchBridge @Inject constructor(
     @Volatile
     private var lastVerifiedHomeHtml: String? = null
 
-    private val _lastContentSource = MutableStateFlow(ContentSource.LIVE)
-    val lastContentSource: StateFlow<ContentSource> = _lastContentSource.asStateFlow()
 
     private val urlContentSourceLock = Any()
     private val urlContentSourceMap = object : LruCache<String, ContentSource>(1000) {}
@@ -386,7 +381,6 @@ class WebViewFetchBridge @Inject constructor(
     }
 
     private fun recordUrlContentSource(url: String, source: ContentSource) {
-        _lastContentSource.value = source
         val normalized = normalizeSourceKey(url)
         synchronized(urlContentSourceLock) {
             if (normalized.isNotBlank()) {
@@ -411,9 +405,8 @@ class WebViewFetchBridge @Inject constructor(
             ""
         }
         synchronized(urlContentSourceLock) {
-            if (urlContentSourceMap.get(normalized) == ContentSource.WAYBACK_ARCHIVE) {
-                return true
-            }
+            // Tam adresin kaynağı biliniyorsa aynı yolun başka filtresi sonucu değiştirmesin.
+            urlContentSourceMap.get(normalized)?.let { return it == ContentSource.WAYBACK_ARCHIVE }
             if (pathOnly.isNotBlank() &&
                 urlContentSourceMap.get(pathOnly) == ContentSource.WAYBACK_ARCHIVE
             ) {
@@ -484,7 +477,6 @@ class WebViewFetchBridge @Inject constructor(
         cookieJar.syncFromWebViewCookieManager(verifiedUrl)
         cookieJar.flush()
         markDomVerified(getActiveBaseDomain())
-        _lastContentSource.value = ContentSource.LIVE
 
         if (!extractedOuterHtml.isNullOrBlank() && hasTopicListElements(extractedOuterHtml)) {
             lastVerifiedHomeHtml = extractedOuterHtml

@@ -43,7 +43,6 @@ import com.example.data.repository.EksiRepository
 import com.example.util.MemoryTrimRegistry
 import com.example.network.CloudflareChallengeEvent
 import com.example.network.CloudflareChallengeManager
-import com.example.network.ContentSource
 import com.example.network.UserAgentProvider
 import com.example.network.WebViewCookieJar
 import com.example.network.WebViewFetchBridge
@@ -327,7 +326,6 @@ class EksinViewModel @Inject constructor(
     val isGeminiKeyConfigured: StateFlow<Boolean> = _isGeminiKeyConfigured.asStateFlow()
 
     val geminiKeyDecryptionWarning: StateFlow<String?> = geminiHelper.keyDecryptionWarning
-    val lastContentSource: StateFlow<ContentSource> = webViewFetchBridge.lastContentSource
 
     private val _aiImageState = MutableStateFlow<AiImageState>(AiImageState.Idle)
     val aiImageState: StateFlow<AiImageState> = _aiImageState.asStateFlow()

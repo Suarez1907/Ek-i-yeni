@@ -1494,6 +1494,7 @@ class EksiRepository @Inject constructor(
                 )
                 return withContext(Dispatchers.Default) {
                     eksiParser.parseTopicPage(html = html, requestedUrl = url, fallbackPage = pageToLoad)
+                        .copy(isFromWaybackArchive = webViewFetchBridge.isUrlServedFromWayback(url))
                 }
             }
 
